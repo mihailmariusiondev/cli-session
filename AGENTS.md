@@ -5,7 +5,7 @@ Python library with the session code every own site CLI needs: cookies and User-
 | Task | Command |
 |------|---------|
 | Test | `uv sync --locked --python 3.12 && uv run --locked pytest` |
-| Test one | `uv run --locked pytest tests/test_session.py -k <name>` |
+| Test one | `uv run --locked pytest tests/test_cli_session.py -k <name>` |
 | Build | `uv build --wheel` |
 
 ## Runtime

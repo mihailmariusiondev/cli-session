@@ -80,5 +80,8 @@ class Session:
                     raise Blocked(verdict, reply)
             if verdict == "ok":
                 return reply
-            if attempt or not idempotent or not self.renew or not self.renew():
+            if attempt or not idempotent or not self.renew:
                 raise LoggedOut(reply)
+            with self.pacer.locked():  # renew rewrites the jar: never alongside another process's save
+                if not self.renew():
+                    raise LoggedOut(reply)

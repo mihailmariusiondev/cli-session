@@ -28,4 +28,5 @@ reply = site.request("GET", "https://example.test/api", {"User-Agent": user_agen
 - `Pacer` keeps `until`, `reason` and `last` in one file under `flock`: one request at a time across processes, spaced by `interval`. `Pacer.turn()` and `Session.send()` serve flows that are not one plain request (a sign-in), `Pacer.halt()` writes a cool-down found outside a request.
 - `renew_from_chrome(path, chrome_dir, domain, names=..., same_account=...)` copies the profile's cookies into the jar file when they differ; `same_account(saved, fresh)` can refuse a swap to another account.
 - `chrome_cookies(chrome_dir, domain, profile="Default")` reads the cookie store of that profile through yt-dlp's reader (Chrome's microsecond expiry converted to Unix seconds); the profile is never written.
+- curl_cffi's impersonation sends its own `Sec-CH-UA` and `Sec-CH-UA-Platform` defaults: a caller sending a Linux User-Agent sets both headers itself so they agree.
 - `user_agent` and `impersonation` take the version from `Last Version` (Chrome 159 when unreadable, never 0) and pick the closest curl_cffi fingerprint not above it. Requests ignore proxy variables of the environment.
