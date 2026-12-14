@@ -1,0 +1,85 @@
+"""One state file per site: cool-down (until, reason) and last request, under flock so one command talks to the site at a time."""
+import fcntl
+import json
+import random
+import time
+from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+from .errors import CoolingDown
+
+
+def cooldown_seconds(retry_after):
+    """Retry-After (seconds or HTTP date) as a wait, at least 60 s; one hour when the site gave none."""
+    raw = str(retry_after or "").strip()
+    try:
+        delay = int(raw) if raw.isdecimal() else parsedate_to_datetime(raw).timestamp() - time.time()
+    except (TypeError, ValueError):
+        delay = 3600
+    return max(60, delay)
+
+
+def read_state(f):
+    f.seek(0)
+    try:
+        data = json.loads(f.read())
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):  # an older bare timestamp
+        data = {"until": data}
+    return {"until": float(data.get("until") or 0), "reason": data.get("reason"), "last": float(data.get("last") or 0)}
+
+
+def write_state(f, state):
+    f.seek(0)
+    f.truncate()
+    f.write(json.dumps(state))
+    f.flush()
+
+
+class Pacer:
+    def __init__(self, path, interval=(1.0, 3.0)):
+        """`interval` = (low, high) seconds: a request waits until a random point of it has passed since the last response."""
+        self.path, self.interval = Path(path), interval
+
+    @contextmanager
+    def locked(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self.path.open("a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield f
+
+    def state(self):
+        """Current state without the lock (for status output)."""
+        try:
+            with self.path.open() as f:
+                return read_state(f)
+        except OSError:
+            return {"until": 0.0, "reason": None, "last": 0.0}
+
+    @contextmanager
+    def turn(self):
+        """The lock is held for the whole request. Refuses (CoolingDown) during a cool-down, waits out the interval, and yields
+        `cool(reason, retry_after=None)`, which writes a cool-down for every later command."""
+        with self.locked() as f:
+            state = read_state(f)
+            if state["until"] > time.time():
+                raise CoolingDown(state)
+            time.sleep(max(0, state["last"] + random.uniform(*self.interval) - time.time()))
+
+            def cool(reason, retry_after=None):
+                state.update(until=time.time() + cooldown_seconds(retry_after), reason=reason)
+
+            try:
+                yield cool
+            finally:
+                state["last"] = time.time()
+                write_state(f, state)
+
+    def halt(self, reason, retry_after=None):
+        """A durable stop found outside a request (a drift check, a waiting room): same file, same lock."""
+        with self.locked() as f:
+            state = read_state(f)
+            state.update(until=time.time() + cooldown_seconds(retry_after), reason=reason)
+            write_state(f, state)

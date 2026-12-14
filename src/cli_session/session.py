@@ -1,0 +1,84 @@
+"""One request: paced and serialised, sent with the owner Chrome's TLS fingerprint, rotated cookies saved, the answer classified."""
+import re
+import types
+from email.message import Message
+from typing import NamedTuple
+from urllib.request import Request
+
+from curl_cffi import requests as curl
+from curl_cffi.requests.exceptions import RequestException
+
+from .chrome import impersonation
+from .errors import Blocked, LoggedOut
+from .jar import entries_from_jar, jar_from_entries, read_jar, save_jar
+
+CHALLENGE_PAGE = re.compile(r"<title>[^<]*Just a moment|data-sitekey|class=[\"'][^\"']*(?:g-recaptcha|h-captcha)|<iframe[^>]+(?:recaptcha|hcaptcha)|<img[^>]+captcha", re.I)
+
+
+class Reply(NamedTuple):
+    status: int
+    headers: dict  # lower-cased names
+    body: bytes
+
+    @property
+    def text(self):
+        return self.body.decode("utf-8", errors="replace")
+
+
+def default_classify(reply):
+    """"ok", "logged_out", "challenge" or "rate_limited". A CLI's own classify may return any other string: it is taken as the reason of a block."""
+    if reply.headers.get("cf-mitigated") == "challenge" or CHALLENGE_PAGE.search(reply.body[:60000].decode("latin-1")):
+        return "challenge"
+    if reply.status == 401:
+        return "logged_out"
+    return "rate_limited" if reply.status in (403, 429) else "ok"
+
+
+def send(jar, method, url, headers, body=None, *, impersonate, timeout=18):
+    """One request with Chrome's TLS/HTTP2 fingerprint, no environment proxies, redirects not followed. Cookies go in and out through `jar`
+    (a CookieJar). Returns (status, lower-cased headers, bytes); a dead network is an OSError."""
+    request = Request(url, method=method)
+    jar.add_cookie_header(request)
+    cookie = {"Cookie": request.get_header("Cookie")} if request.has_header("Cookie") else {}
+    try:
+        with curl.Session(trust_env=False) as session:
+            reply = session.request(method, url, data=body, timeout=timeout, allow_redirects=False, impersonate=impersonate, headers={**headers, **cookie})
+    except RequestException as error:
+        raise OSError(str(error)) from None
+    cookies = Message()
+    for line in reply.headers.get_list("set-cookie"):
+        cookies["Set-Cookie"] = line
+    jar.extract_cookies(types.SimpleNamespace(info=lambda: cookies), request)
+    return reply.status_code, {key.lower(): value for key, value in reply.headers.items()}, reply.content
+
+
+class Session:
+    def __init__(self, pacer, jar_path, chrome_dir, *, load=None, classify=default_classify, renew=None):
+        """`load()` -> CookieJar (default: the entries of `jar_path`); `renew()` -> True if it put a newer session where `load` reads it
+        (usually `renew_from_chrome`); `classify(reply)` as `default_classify`."""
+        self.pacer, self.jar_path, self.chrome_dir, self.classify, self.renew = pacer, jar_path, chrome_dir, classify, renew
+        self.load = load or (lambda: jar_from_entries(read_jar(jar_path)))
+
+    def send(self, jar, method, url, headers, body=None):
+        return send(jar, method, url, headers, body, impersonate=impersonation(self.chrome_dir))
+
+    def request(self, method, url, headers, body=None, *, idempotent=None):
+        """The Reply of a request the site did not refuse. Raises Blocked (cool-down written), CoolingDown (nothing sent), LoggedOut, OSError (network).
+        Signed out on an idempotent request (a GET unless said otherwise): the session is re-read from Chrome once and the request repeated once.
+        A write is never repeated."""
+        idempotent = method == "GET" if idempotent is None else idempotent
+        for attempt in (0, 1):
+            with self.pacer.turn() as cool:
+                jar = self.load()
+                before = entries_from_jar(jar)
+                reply = Reply(*self.send(jar, method, url, headers, body))
+                if entries_from_jar(jar) != before:
+                    save_jar(self.jar_path, entries_from_jar(jar))
+                verdict = self.classify(reply)
+                if verdict not in ("ok", "logged_out"):
+                    cool(verdict, reply.headers.get("retry-after"))
+                    raise Blocked(verdict, reply)
+            if verdict == "ok":
+                return reply
+            if attempt or not idempotent or not self.renew or not self.renew():
+                raise LoggedOut(reply)
