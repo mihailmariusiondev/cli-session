@@ -322,6 +322,12 @@ def test_contract_hint_and_envelope():
     assert hint(p, ["search", "--price-mn=5"], "unrecognized arguments: --price-mn=5") == "Did you mean `demo search --price-min=5`?"
     assert hint(p, ["search", "--deal", "sael"], "argument --deal: invalid choice: 'sael' (choose from 'sale', 'rent')") == "Did you mean `demo search --deal sale`?"
     assert hint(p, ["search", "--zzz"], "unrecognized arguments: --zzz") == "Run `demo search --help`."
+    srch.add_argument("--fresh", action="store_true")
+    assert hint(p, ["search", "--fields", "a,b"], "unrecognized arguments: --fields a,b") == "Run `demo search --help`."
+    srch.add_argument("--fields")
+    # a bad flag with a value never maps to a value-less flag (publi24 suggested `--fresh title,price`)
+    assert hint(p, ["search", "--feilds", "a,b"], "unrecognized arguments: --feilds a,b") == "Did you mean `demo search --fields a,b`?"
+    assert hint(p, ["search", "--frseh"], "unrecognized arguments: --frseh") == "Did you mean `demo search --fresh`?"
     assert hint(p, [], "the following arguments are required: command") == "Run `demo --help`."
     e = envelope(2, "usage", error=error("usage", "bad", "run it"))
     assert e["ok"] is False and e["exit_code"] == 2 and set(e["error"]) == {"code", "message", "retryable", "write_happened", "next_step"}

@@ -32,7 +32,10 @@ def hint(parser, argv, message):
     if bad:
         word = bad[1].split("=")[0]
         if word.startswith("-"):
-            pool = [s for a in sub._actions for s in a.option_strings]
+            at = next((i for i, t in enumerate(argv) if t.split("=")[0] == word), None)
+            # a bad flag followed by a value only matches flags that take one (`--feilds a,b` is not `--fresh a,b`)
+            valued = at is not None and ("=" in argv[at] or at + 1 < len(argv) and not argv[at + 1].startswith("-"))
+            pool = [s for a in sub._actions if not valued or a.nargs != 0 for s in a.option_strings]
         else:
             pool = re.sub(r"['\"]", "", (re.search(r"choose from (.*)\)", message) or [None, ""])[1]).split(", ")
         close = difflib.get_close_matches(word, pool, 1, 0.6)
