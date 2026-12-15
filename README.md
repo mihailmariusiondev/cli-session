@@ -2,6 +2,8 @@
 
 Session code for unofficial site CLIs, so each one stops carrying its own copy: cookies and User-Agent read from an owner Chrome profile's files, a Chrome-fingerprint connection, request classification with one renewal, pacing and cool-down. Version 0.1.0, [MIT licensed](LICENSE).
 
+The contract these CLIs follow, and the recipe for building one from a website, is in [CONTRACT.md](CONTRACT.md); `cli_session.cli` holds its exit table, envelope and usage-error hint.
+
 ## Install
 
 ```toml

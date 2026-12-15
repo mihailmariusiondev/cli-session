@@ -306,3 +306,23 @@ def test_halt_writes_a_cool_down_outside_a_request(tmp_path):
 ])
 def test_default_classify(status, headers, body, verdict):
     assert cli_session.default_classify(cli_session.Reply(status, headers, body)) == verdict
+
+
+def test_contract_hint_and_envelope():
+    import argparse
+    from cli_session.cli import EXIT, envelope, error, hint
+    p = argparse.ArgumentParser(prog="demo")
+    s = p.add_subparsers(dest="command")
+    s.add_parser("doctor")
+    srch = s.add_parser("search")
+    srch.add_argument("--price-min")
+    srch.add_argument("--deal", choices=("sale", "rent"))
+    assert hint(p, ["doctr"], "argument command: invalid choice: 'doctr' (choose from 'doctor', 'search')") == "Did you mean `demo doctor`?"
+    assert hint(p, ["doctr"], "argument command: invalid choice: 'doctr' (choose from doctor, search)") == "Did you mean `demo doctor`?"
+    assert hint(p, ["search", "--price-mn=5"], "unrecognized arguments: --price-mn=5") == "Did you mean `demo search --price-min=5`?"
+    assert hint(p, ["search", "--deal", "sael"], "argument --deal: invalid choice: 'sael' (choose from 'sale', 'rent')") == "Did you mean `demo search --deal sale`?"
+    assert hint(p, ["search", "--zzz"], "unrecognized arguments: --zzz") == "Run `demo search --help`."
+    assert hint(p, [], "the following arguments are required: command") == "Run `demo --help`."
+    e = envelope(2, "usage", error=error("usage", "bad", "run it"))
+    assert e["ok"] is False and e["exit_code"] == 2 and set(e["error"]) == {"code", "message", "retryable", "write_happened", "next_step"}
+    assert envelope(0, "ok", {"x": 1})["error"] is None and sorted(EXIT) == [0, 1, 2, 3, 4, 5, 6]
