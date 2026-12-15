@@ -18,7 +18,7 @@ Rules for command-line tools that an agent drives (site CLIs, registers, archive
 12. **No browser at runtime.** The session comes from the owner's browser files on disk or a `.env`; credentials never travel on argv or into output.
 13. **Help teaches the path.** Task commands first, one example each, the exit table in the epilog; the skill description names the site, the jobs, the trigger words in the owner's languages and "never a browser".
 14. **An offline suite, real misses included.** Sockets disabled, synthetic fixtures. Each wrong call an agent really made (a flag from a sibling tool, a positional where a flag belongs) becomes a test that exits 2 with a working `next_step`.
-15. **Checked as installed.** A black-box check runs the installed command: envelope on success and on a bogus flag, the exit codes, and `doctor` inside a network-less namespace with the state directories compared before and after (mtime and size). A tool is done when that check is green and one paced live read worked.
+15. **Checked as installed.** A black-box check runs the installed command: envelope on success and on a bogus flag, the exit codes, and `doctor` inside a network-less namespace with the state directories compared before and after (mtime and size). A tool is done when that check is green, one paced live read worked and its writes are proven on a test account (or marked as having none).
 
 ## Building a CLI from a website with REA
 
