@@ -1,0 +1,33 @@
+# cli-session
+
+Session code for unofficial site CLIs, so each one stops carrying its own copy: cookies and User-Agent read from the user's Chrome profile files, a connection that uses the user's Chrome session, request classification with one renewal, pacing and cool-down. Version 0.1.0, [MIT licensed](LICENSE).
+
+The contract these CLIs follow, and the recipe for building one from a website, is in [CONTRACT.md](CONTRACT.md); `cli_session.cli` holds its exit table, envelope and usage-error hint.
+
+## Install
+
+```toml
+dependencies = ["cli-session @ git+https://github.com/mihailmariusiondev/cli-session@<commit>"]
+```
+
+With hatchling as the build backend, add `[tool.hatch.metadata]` `allow-direct-references = true` to the consumer's `pyproject.toml`.
+
+## Use
+
+```python
+from cli_session import Pacer, Session, Blocked, LoggedOut, CoolingDown, renew_from_chrome, user_agent
+
+chrome = "/path/to/chrome-user-data-dir"      # holds Default/Cookies and "Last Version"
+jar = "/path/to/state/cookies.json"            # saved 0600, atomically
+site = Session(Pacer("/path/to/state/pace.json", interval=(1, 3)), jar, chrome,
+               renew=lambda: renew_from_chrome(jar, chrome, "example.test", names={"session"}))
+reply = site.request("GET", "https://example.test/api", {"User-Agent": user_agent(chrome)})
+```
+
+- `request` classifies the answer with `classify(reply)`: `"ok"`, `"logged_out"`, `"challenge"`, `"rate_limited"`, or any other string as a block reason. The default marks `cf-mitigated`, a captcha page, 401 and 403/429.
+- A signed-out answer to an idempotent request (a GET unless `idempotent=` says otherwise) calls `renew()` once; if it returns true the request is sent once more. A write is never repeated.
+- A block writes the cool-down (`Retry-After`, at least 60 s, one hour when absent) and raises `Blocked` (`exit_code` 5). While it runs every command gets `CoolingDown` without sending anything. Anything signed out for good raises `LoggedOut`; a dead network raises `OSError`.
+- `Pacer` keeps `until`, `reason` and `last` in one file under `flock`: one request at a time across processes, spaced by `interval`. `Pacer.turn()` and `Session.send()` serve flows that are not one plain request (a sign-in), `Pacer.halt()` writes a cool-down found outside a request.
+- `renew_from_chrome(path, chrome_dir, domain, names=..., same_account=...)` copies the profile's cookies into the jar file when they differ; `same_account(saved, fresh)` can refuse a swap to another account.
+- `chrome_cookies(chrome_dir, domain, profile="Default")` reads the cookie store of that profile through yt-dlp's reader (Chrome's microsecond expiry converted to Unix seconds); the profile is never written.
+- `user_agent` and `impersonation` use the user's Chrome session and version, taken from `Last Version` (Chrome 159 when unreadable, never 0). Requests ignore proxy variables of the environment.
