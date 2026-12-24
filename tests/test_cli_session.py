@@ -129,9 +129,25 @@ def test_same_account_hook_can_refuse_the_swap(tmp_path, monkeypatch):
     assert {e["name"]: e["value"] for e in read_jar(path)}["session"] == "new"
 
 
-def test_the_first_session_is_copied_without_asking_the_hook(tmp_path, monkeypatch):
-    chrome_holds(monkeypatch, session="first")
-    assert renew_from_chrome(tmp_path / "jar.json", "/chrome", "example.test", same_account=lambda *_: False) is True
+def test_same_account_is_asked_with_nothing_saved_too(tmp_path, monkeypatch):
+    # a signed-out answer deletes the login cookies and the emptied jar is saved: that must not let another account in
+    path, asked = tmp_path / "jar.json", []
+    chrome_holds(monkeypatch, session="theirs")
+    for left in ({}, {"other": "k"}):
+        saved(path, **left)
+        assert renew_from_chrome(path, "/chrome", "example.test", names={"session"}, same_account=lambda old, fresh: asked.append(old)) is False
+        assert {e["name"]: e["value"] for e in read_jar(path)} == left
+    assert asked == [[], []]
+    assert renew_from_chrome(path, "/chrome", "example.test", names={"session"}, same_account=lambda old, fresh: True) is True
+
+
+def test_an_expired_chrome_cookie_never_replaces_the_saved_one(tmp_path, monkeypatch):
+    path, now = tmp_path / "jar.json", int(real_time.time())
+    saved(path, session="rotated")
+    fake_chrome(monkeypatch, [cookie("session", "stale", expires=(now - 60 + CHROME_EPOCH) * 1_000_000)])
+    assert renew_from_chrome(path, "/chrome", "example.test") is False and read_jar(path)[0]["value"] == "rotated"
+    fake_chrome(monkeypatch, [cookie("session", "stale", expires=now - 60), cookie("live", "1", expires=now + 600), cookie("tab", "2")])
+    assert [e["name"] for e in chrome_cookies("/chrome", "example.test")] == ["live", "tab"]
 
 
 # --- installed copy only ---
@@ -228,10 +244,10 @@ class Site:
 
     def send(self, jar, method, url, headers, body=None, *, impersonate):
         self.sent.append((method, url))
-        status, headers, rotate = (self.answers.pop(0) + (None,))[:3]
+        status, headers, rotate, answer_body = (*self.answers.pop(0), None, None)[:4]
         if rotate:
             jar.set_cookie(cookie("session", rotate))
-        return status, headers, b""
+        return status, headers, answer_body or b""
 
 
 def test_a_signed_out_get_rereads_chrome_once_and_repeats_once(tmp_path, monkeypatch):
@@ -258,10 +274,55 @@ def test_a_write_is_never_repeated(tmp_path, monkeypatch):
     assert len(site.sent) == 1 and site.renewed == []
 
 
+@pytest.mark.parametrize("answer", [(403, {}), (429, {}), (200, {"cf-mitigated": "challenge"})])
+def test_a_refusal_of_the_write_itself_is_unconfirmed(tmp_path, monkeypatch, answer):
+    site = Site(tmp_path, monkeypatch, [answer, (200, {})])
+    with pytest.raises(Blocked) as stop:
+        site.session.request("POST", "https://example.test/a", {}, b"x=1")
+    assert (stop.value.exit_code, stop.value.write_happened) == (6, "unknown") and len(site.sent) == 1
+    with pytest.raises(CoolingDown) as again:  # the cool-down is written all the same, and this one sent nothing
+        site.session.request("POST", "https://example.test/a", {}, b"x=1")
+    assert (again.value.exit_code, again.value.write_happened) == (5, False) and len(site.sent) == 1
+
+
+def test_a_write_sent_as_a_get_and_a_refused_read(tmp_path, monkeypatch):
+    for name, idempotent, want in (("a", False, (6, "unknown")), ("b", None, (5, False))):
+        site = Site(tmp_path / name, monkeypatch, [(429, {})])
+        with pytest.raises(Blocked) as stop:
+            site.session.request("GET", "https://example.test/a", {}, idempotent=idempotent)
+        assert (stop.value.exit_code, stop.value.write_happened) == want
+
+
+@pytest.mark.parametrize("answer,want", [((401, {}), (3, False)), ((302, {}), (3, False)), ((403, {}), (6, "unknown")), ((200, {}), (6, "unknown")),
+                                         ((401, {"cf-mitigated": "challenge"}), (6, "unknown")),
+                                         ((401, {}, None, b"<title>Just a moment...</title>"), (6, "unknown"))])
+def test_only_a_plain_sign_out_proves_the_write_did_not_happen(tmp_path, monkeypatch, answer, want):
+    site = Site(tmp_path, monkeypatch, [answer])
+    site.session.classify = lambda reply: "logged_out"  # a CLI may read a 403 or a page without the account as signed out
+    with pytest.raises(LoggedOut) as stop:
+        site.session.request("POST", "https://example.test/a", {}, b"x=1")
+    assert (stop.value.exit_code, stop.value.write_happened) == want
+
+
 def test_a_caller_can_mark_a_post_as_an_idempotent_read(tmp_path, monkeypatch):
     site = Site(tmp_path, monkeypatch, [(401, {}), (200, {})], renew=True)
     assert site.session.request("POST", "https://example.test/search", {}, b"q=1", idempotent=True).status == 200
     assert len(site.sent) == 2
+
+
+def test_hint_never_guesses_between_two_words_nor_edits_the_users_text():
+    import argparse
+
+    from cli_session.cli import hint
+    p = argparse.ArgumentParser(prog="demo")
+    for flag in ("--min-price", "--max-price", "--price"):
+        p.add_argument(flag)
+    p.add_argument("--sort", choices=["price", "newest"])
+    p.add_subparsers(dest="command").add_parser("send").add_argument("--text")
+    assert hint(p, ["--mix-price", "5"], "unrecognized arguments: --mix-price 5") == "Run `demo --help`."
+    assert hint(p, ["--sort=-price"], "argument --sort: invalid choice: '-price' (choose from 'price', 'newest')") == "Did you mean `demo --sort=price`?"
+    wrong = "argument command: invalid choice: 'sent' (choose from 'send')"
+    assert hint(p, ["sent", "--text", "sent"], wrong) == "Did you mean `demo send --text sent`?"
 
 
 @pytest.mark.parametrize("answer,verdict,seconds", [((429, {"retry-after": "120"}), "rate_limited", 120), ((403, {}), "rate_limited", 3600),
@@ -355,6 +416,35 @@ def test_default_classify(status, headers, body, verdict):
     assert cli_session.default_classify(cli_session.Reply(status, headers, body)) == verdict
 
 
+def test_hint_corrects_only_the_flag_argparse_names():
+    import argparse
+    from cli_session.cli import hint
+    p = argparse.ArgumentParser(prog="demo")
+    p.add_argument("--query")
+    p.add_argument("--deal", choices=("sale", "rent"))
+    p.add_argument("-k", "--kind", choices=("land", "house"))
+    deal, kind = "argument --deal: invalid choice: 'rnet' (choose from 'sale', 'rent')", "argument -k/--kind: invalid choice: 'lnad' (choose from 'land', 'house')"
+    assert hint(p, ["--query=rnet", "--deal=rnet"], deal) == "Did you mean `demo --query=rnet --deal=rent`?"
+    assert hint(p, ["--query", "rnet", "--deal", "rnet"], deal) == "Did you mean `demo --query rnet --deal rent`?"
+    assert hint(p, ["-k", "lnad"], kind) == "Did you mean `demo -k land`?"
+    assert hint(p, ["-klnad"], kind) == "Run `demo --help`."  # a command that would come back unchanged is not offered
+
+
+@pytest.mark.parametrize("wrong,valid,offered", [
+    ("--unread", "--read", False), ("--price-from", "--price-to", False), ("photo-move", "photo-remove", False), ("unblock", "block", False), ("-x", "-o", False),
+    ("--limt", "--limit", True), ("--limitt", "--limit", True), ("--linit", "--limit", True), ("--feilds", "--fields", True), ("photo-remvoe", "photo-remove", True)])
+def test_hint_offers_only_a_word_one_slip_away(wrong, valid, offered):
+    import argparse
+    from cli_session.cli import hint
+    p = argparse.ArgumentParser(prog="demo")
+    if wrong.startswith("-"):
+        p.add_argument(valid)
+        message = f"unrecognized arguments: {wrong} 1"
+    else:
+        message = f"argument command: invalid choice: '{wrong}' (choose from '{valid}', 'zzz')"
+    assert hint(p, [wrong, "1"], message) == (f"Did you mean `demo {valid} 1`?" if offered else "Run `demo --help`.")
+
+
 def test_contract_hint_and_envelope():
     import argparse
     from cli_session.cli import EXIT, envelope, error, hint
@@ -376,6 +466,12 @@ def test_contract_hint_and_envelope():
     assert hint(p, ["search", "--feilds", "a,b"], "unrecognized arguments: --feilds a,b") == "Did you mean `demo search --fields a,b`?"
     assert hint(p, ["search", "--frseh"], "unrecognized arguments: --frseh") == "Did you mean `demo search --fresh`?"
     assert hint(p, [], "the following arguments are required: command") == "Run `demo --help`."
+    # the two dashes are not likeness: a flag that means something else is never offered
+    for flag in ("--name", "--type", "--out", "--asc", "--save", "--category"):
+        srch.add_argument(flag)
+    for wrong in ("--since", "--year", "--code", "--city"):
+        assert hint(p, ["search", wrong, "x"], f"unrecognized arguments: {wrong} x") == "Run `demo search --help`."
+    assert hint(p, ["search", "--deal=sael"], "argument --deal: invalid choice: 'sael' (choose from 'sale', 'rent')") == "Did you mean `demo search --deal=sale`?"
     e = envelope(2, "usage", error=error("usage", "bad", "run it"))
     assert e["ok"] is False and e["exit_code"] == 2 and set(e["error"]) == {"code", "message", "retryable", "write_happened", "next_step"}
     assert envelope(0, "ok", {"x": 1})["error"] is None and sorted(EXIT) == [0, 1, 2, 3, 4, 5, 6]

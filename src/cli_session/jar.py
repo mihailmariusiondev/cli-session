@@ -41,14 +41,15 @@ def entries_from_jar(jar):
 
 def renew_from_chrome(path, chrome_dir, domain, *, names=None, profile="Default", same_account=None):
     """Put the user's Chrome cookies for `domain` (only those called `names`, if given) into the jar file at `path`, replacing same-named ones.
-    True only when Chrome holds a value the jar lacks (the same one cannot help). `same_account(saved, fresh)` may refuse the swap: it gets both
-    entry lists and is called only when the jar already holds a session, so another account in that Chrome never replaces this one."""
+    True only when Chrome holds a value the jar lacks (the same one cannot help). `same_account(saved, fresh)` may refuse the swap, so
+    another account in that Chrome never replaces this one. It gets both entry lists and is always asked: `saved` is [] on the first session and also
+    after a signed-out answer deleted the login cookies, which the jar alone cannot tell apart; a hook with no account on record accepts."""
     fresh = [e for e in chrome_cookies(chrome_dir, domain, profile) if names is None or e["name"] in names]
     saved = read_jar(path)
     old = [e for e in saved if names is None or e["name"] in names]
     if not fresh or {e["value"] for e in fresh} <= {e["value"] for e in old}:
         return False
-    if old and same_account and not same_account(old, fresh):
+    if same_account and not same_account(old, fresh):
         return False
     save_jar(path, [e for e in saved if e["name"] not in {f["name"] for f in fresh}] + fresh)
     return True

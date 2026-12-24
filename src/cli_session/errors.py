@@ -1,4 +1,5 @@
-"""Typed stops a CLI maps to its own envelope: Blocked and CoolingDown are exit 5, LoggedOut is the CLI's session-required exit."""
+"""Typed stops a CLI maps to its own envelope by `exit_code`: LoggedOut 3, Blocked and CoolingDown 5, and 6 for the first two when they answered a
+write that may have landed (`write_happened` "unknown")."""
 
 
 class NotInstalled(OSError):
@@ -7,21 +8,26 @@ class NotInstalled(OSError):
 
 
 class SessionError(Exception):
-    def __init__(self, reply=None):
+    exit_code = 3
+
+    def __init__(self, reply=None, write_happened=False):
         super().__init__(type(self).__name__)
         self.reply = reply  # the Reply that caused it, when there was one
+        self.write_happened = write_happened  # "unknown" when the refused request was a write that may have landed (CONTRACT rule 4)
+        if write_happened == "unknown":
+            self.exit_code = 6
 
 
 class LoggedOut(SessionError):
-    """The site treats us as signed out and no renewal from Chrome helped (or the request was a write)."""
+    """The site treats us as signed out and no renewal from Chrome helped (or the request was a write). Exit 6 when the answer does not prove the write was refused."""
 
 
 class Blocked(SessionError):
-    """The site refused us (challenge, rate limit, or the CLI's own reason); the cool-down is already written."""
+    """The site refused us (challenge, rate limit, or the CLI's own reason); the cool-down is already written. Exit 6 when it refused a write."""
     exit_code = 5
 
-    def __init__(self, verdict, reply=None):
-        super().__init__(reply)
+    def __init__(self, verdict, reply=None, write_happened=False):
+        super().__init__(reply, write_happened)
         self.verdict = verdict
 
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `hint` offers a word only when it is one slip away (one letter added, missing or changed, or two neighbours swapped): `--since` no longer becomes `--name`, nor `--unread` `--read`. It also corrects `--flag=value`, only under the flag argparse names.
+- A refused write is unconfirmed: `Blocked` carries `write_happened` `"unknown"` and `exit_code` 6 when the request was not idempotent, `LoggedOut` carries both too (3, or 6 when the answer does not prove a refusal). Reads and `CoolingDown` are unchanged. Each CLI must map `write_happened` and `exit_code` into its own envelope: moving the pin alone does not.
+- `renew_from_chrome` always asks `same_account`, also when the jar holds none of the cookies (a signed-out answer may have deleted them); a hook must accept or refuse an empty `saved`.
+- `chrome_cookies` leaves expired cookies out, so a stale file copy no longer replaces a newer saved cookie.
+- CONTRACT.md: one shape for unconfirmed writes (rule 4) and for cut lists (rule 8), bodies cut half-way (rule 1), same account on renewal (rule 12).
 - `cli_session.installed.require_installed()`: every paced turn and every connection refuses (`NotInstalled`, an OSError, reason on stderr) unless the library sits under the user's mise installs dir. A consumer's test suite needs an autouse fixture that points `cli_session.installed.INSTALLS` at its own venv.
 - CONTRACT.md (15 rules for agent-driven CLIs and the website-to-CLI recipe with REA) and `cli_session.cli` (exit table, envelope, usage-error hint).
 - First version: cookies of a domain from the user's Chrome profile files (Chrome expiry converted, Default profile or a named one), the profile Chrome's User-Agent and version with a fixed fallback, a paced request that classifies the answer and renews the session from Chrome once on a signed-out read, a per-site cool-down file under flock, and an atomic 0600 cookie file.

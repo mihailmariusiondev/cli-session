@@ -67,8 +67,10 @@ class Session:
     def request(self, method, url, headers, body=None, *, idempotent=None):
         """The Reply of a request the site did not refuse. Raises Blocked (cool-down written), CoolingDown (nothing sent), LoggedOut, OSError (network).
         Signed out on an idempotent request (a GET unless said otherwise): the session is re-read from Chrome once and the request repeated once.
-        A write is never repeated."""
+        A write is never repeated, and a refusal of it carries `write_happened` "unknown": sites have answered 403 to a change they had applied. Only a
+        plain sign-out (a 401 or a redirect that is no challenge) says it did not happen. A write sent as a GET needs `idempotent=False`."""
         idempotent = method == "GET" if idempotent is None else idempotent
+        happened = False if idempotent else "unknown"
         for attempt in (0, 1):
             with self.pacer.turn() as cool:
                 jar = self.load()
@@ -79,11 +81,12 @@ class Session:
                 verdict = self.classify(reply)
                 if verdict not in ("ok", "logged_out"):
                     cool(verdict, reply.headers.get("retry-after"))
-                    raise Blocked(verdict, reply)
+                    raise Blocked(verdict, reply, happened)
             if verdict == "ok":
                 return reply
             if attempt or not idempotent or not self.renew:
-                raise LoggedOut(reply)
+                plain = (reply.status == 401 or 300 <= reply.status < 400) and default_classify(reply) != "challenge"
+                raise LoggedOut(reply, False if plain else happened)
             with self.pacer.locked():  # renew rewrites the jar: never alongside another process's save
                 if not self.renew():
                     raise LoggedOut(reply)

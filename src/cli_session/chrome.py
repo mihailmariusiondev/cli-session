@@ -1,6 +1,7 @@
 """Read the user's Chrome profile from the files on disk: cookies, version, User-Agent. No browser is started and nothing is written to the profile."""
 import os
 import re
+import time
 from pathlib import Path
 
 from curl_cffi import requests as curl
@@ -29,7 +30,8 @@ def impersonation(chrome_dir):
 
 def chrome_cookies(chrome_dir, domain, profile="Default"):
     """Cookies of `domain` (and its subdomains) in the profile `chrome_dir/profile`, as a list of {name, value, domain, path, secure, expires};
-    [] when the profile or its store cannot be read. `expires` is Unix seconds, -1 for a session cookie."""
+    [] when the profile or its store cannot be read. `expires` is Unix seconds, -1 for a session cookie. An expired cookie is left out, as Chrome
+    itself does when it sends: its file copy can be older than the one a CLI saved."""
     from yt_dlp.cookies import extract_cookies_from_browser
     try:
         # The profile dir itself, never the user-data dir: yt-dlp would take the newest Cookies file of any profile.
@@ -37,6 +39,7 @@ def chrome_cookies(chrome_dir, domain, profile="Default"):
     except Exception:  # no such profile, locked or unreadable store: the caller falls back to its own stop
         return []
     domain = domain.lstrip(".")
-    return [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path, "secure": bool(c.secure),
+    found = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path, "secure": bool(c.secure),
              "expires": c.expires // 1_000_000 - CHROME_EPOCH if c.expires and c.expires > 1e14 else c.expires or -1}  # yt-dlp hands over Chrome's raw microseconds since 1601
-            for c in jar if c.domain.lstrip(".") == domain or c.domain.endswith("." + domain)]
+             for c in jar if c.domain.lstrip(".") == domain or c.domain.endswith("." + domain)]
+    return [e for e in found if e["expires"] <= 0 or e["expires"] > time.time()]
