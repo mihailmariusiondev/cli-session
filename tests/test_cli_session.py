@@ -1,6 +1,7 @@
 """Offline suite: no sockets (pytest-socket); the connection, Chrome's cookie reader and the clock are replaced."""
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -225,6 +226,26 @@ def test_a_dead_network_is_an_oserror(monkeypatch):
     monkeypatch.setattr(session_module.curl, "Session", Down)
     with pytest.raises(OSError):
         session_module.send(jar_from_entries([]), "GET", "https://example.test/", {}, impersonate="chrome")
+
+
+@pytest.mark.enable_socket
+@pytest.mark.parametrize("status, blocked", [(403, True), (429, True), (200, False), (500, False)])
+def test_a_refusal_whose_body_is_cut_is_still_a_block(tmp_path, status, blocked):
+    """The real curl against a loopback server that promises 100 bytes, sends 4 and hangs up."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        def answer():
+            with server.accept()[0] as peer:
+                peer.recv(65536)
+                peer.sendall(b"HTTP/1.1 %d X\r\nContent-Length: 100\r\nRetry-After: 90\r\nSet-Cookie: s=new\r\n\r\npart" % status)
+        threading.Thread(target=answer, daemon=True).start()
+        jar, pacer = jar_from_entries([]), Pacer(tmp_path / "pace.json", interval=(0, 0))
+        session = Session(pacer, tmp_path / "jar.json", tmp_path, load=lambda: jar)
+        with pytest.raises(Blocked if blocked else OSError) as stop:
+            session.request("GET", "http://127.0.0.1:%d/" % server.getsockname()[1], {})
+    if blocked:
+        assert (stop.value.reply.status, stop.value.reply.body, [c.value for c in jar]) == (status, b"part", ["new"])
+        with pytest.raises(CoolingDown):
+            session.request("GET", "http://127.0.0.1:1/", {})
 
 
 # --- request flow ---

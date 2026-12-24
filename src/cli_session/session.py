@@ -37,7 +37,8 @@ def default_classify(reply):
 
 def send(jar, method, url, headers, body=None, *, impersonate, timeout=18):
     """One request with Chrome's connection profile, no environment proxies, redirects not followed. Cookies go in and out through `jar`
-    (a CookieJar). Returns (status, lower-cased headers, bytes); a dead network is an OSError, and so is a copy that is not a mise install (NotInstalled)."""
+    (a CookieJar). Returns (status, lower-cased headers, bytes); a dead network or a cut body is an OSError (but a cut 403 or 429 comes back
+    with the bytes that arrived), and so is a copy that is not a mise install (NotInstalled)."""
     require_installed()
     request = Request(url, method=method)
     jar.add_cookie_header(request)
@@ -46,7 +47,9 @@ def send(jar, method, url, headers, body=None, *, impersonate, timeout=18):
         with curl.Session(trust_env=False) as session:
             reply = session.request(method, url, data=body, timeout=timeout, allow_redirects=False, impersonate=impersonate, headers={**headers, **cookie})
     except RequestException as error:
-        raise OSError(str(error)) from None
+        reply = error.response  # what had come when the body was cut: a refusal needs no more than its status
+        if reply is None or reply.status_code not in (403, 429):
+            raise OSError(str(error)) from None
     cookies = Message()
     for line in reply.headers.get_list("set-cookie"):
         cookies["Set-Cookie"] = line

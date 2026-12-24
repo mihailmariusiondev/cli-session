@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `send` returns a 403 or 429 whose body was cut, with the bytes that arrived: it used to be a retryable network error with no cool-down.
 - `hint` offers a word only when it is one slip away (one letter added, missing or changed, or two neighbours swapped): `--since` no longer becomes `--name`, nor `--unread` `--read`. It also corrects `--flag=value`, only under the flag argparse names.
 - A refused write is unconfirmed: `Blocked` carries `write_happened` `"unknown"` and `exit_code` 6 when the request was not idempotent, `LoggedOut` carries both too (3, or 6 when the answer does not prove a refusal). Reads and `CoolingDown` are unchanged. Each CLI must map `write_happened` and `exit_code` into its own envelope: moving the pin alone does not.
 - `renew_from_chrome` always asks `same_account`, also when the jar holds none of the cookies (a signed-out answer may have deleted them); a hook must accept or refuse an empty `saved`.
