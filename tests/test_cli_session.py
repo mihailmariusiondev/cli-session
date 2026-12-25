@@ -244,6 +244,7 @@ def test_a_refusal_whose_body_is_cut_is_still_a_block(tmp_path, status, blocked)
             session.request("GET", "http://127.0.0.1:%d/" % server.getsockname()[1], {})
     if blocked:
         assert (stop.value.reply.status, stop.value.reply.body, [c.value for c in jar]) == (status, b"part", ["new"])
+        assert stop.value.reply.cut and not session_module.Reply(status, {}, b"part").cut  # a classify that reads the page can tell half of one
         with pytest.raises(CoolingDown):
             session.request("GET", "http://127.0.0.1:1/", {})
 
@@ -432,9 +433,31 @@ def test_halt_writes_a_cool_down_outside_a_request(tmp_path):
     (200, {}, b"<title>Just a moment...</title>", "challenge"),
     (200, {}, b'<div class="g-recaptcha" data-sitekey="k"></div>', "challenge"),
     (200, {}, b"<p>the word captcha in a label</p>", "ok"),
+    # block pages that come with a 200 and a title in another language, or none
+    (200, {}, b"<title>Un momento...</title><script>(function(){window._cf_chl_opt = {cvId: '3',cType: 'managed'};}());</script>", "challenge"),
+    (200, {}, b"<title>Attention Required! | Cloudflare</title><h1>Sorry, you have been blocked</h1>", "challenge"),
+    (200, {}, b"<title>shop.example.test</title><script>var dd={'rt':'c','host':'geo.captcha-delivery.com'}</script><script src=\"https://ct.captcha-delivery.com/c.js\"></script>", "challenge"),
+    (200, {}, b'<iframe src="https://geo.captcha-delivery.com/interstitial/?initialCid=x"></iframe>', "challenge"),
+    # ordinary pages that load the same vendors' scripts, name their hosts in a policy or write about them
+    (200, {}, b"<title>Listings</title><script>window.__CF$cv$params={r:'x'};a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js'</script>", "ok"),
+    (200, {}, b"<title>Listings</title><script>window.ddjskey='x'</script><script src=\"https://js.datadome.co/tags.js\"></script>", "ok"),
+    (200, {}, b'<meta http-equiv="Content-Security-Policy" content="frame-src https://geo.captcha-delivery.com https://*.captcha-delivery.com">', "ok"),
+    (200, {}, b"<title>Attention required: how to read a lease</title><p>what window._cf_chl_opt means</p>", "ok"),
 ])
 def test_default_classify(status, headers, body, verdict):
     assert cli_session.default_classify(cli_session.Reply(status, headers, body)) == verdict
+
+
+def test_only_the_connection_loads_curl():
+    """A help page, a doctor or a CLI with its own transport must not pay for it; every public name still works."""
+    env = {**os.environ, "PYTHONPATH": str(Path(cli_session.__file__).parent.parent)}
+    code = """import sys, cli_session, cli_session.cli
+from cli_session import Pacer, renew_from_chrome, require_installed, user_agent
+assert "curl_cffi" not in sys.modules
+assert cli_session.session.send is cli_session.send and "curl_cffi" in sys.modules
+from cli_session import Reply, Session, default_classify, impersonation
+assert impersonation("/none").startswith("chrome") and not hasattr(cli_session, "nothing")"""
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 def test_hint_corrects_only_the_flag_argparse_names():

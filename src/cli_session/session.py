@@ -13,7 +13,13 @@ from .errors import Blocked, LoggedOut
 from .installed import require_installed
 from .jar import entries_from_jar, jar_from_entries, read_jar, save_jar
 
-CHALLENGE_PAGE = re.compile(r"<title>[^<]*Just a moment|data-sitekey|class=[\"'][^\"']*(?:g-recaptcha|h-captcha)|<iframe[^>]+(?:recaptcha|hcaptcha)|<img[^>]+captcha", re.I)
+CHALLENGE_PAGE = re.compile(r"<title>[^<]*Just a moment|data-sitekey|class=[\"'][^\"']*(?:g-recaptcha|h-captcha)|<iframe[^>]+(?:recaptcha|hcaptcha)|<img[^>]+captcha"
+                            # what only the block page itself holds: ordinary pages load /cdn-cgi/challenge-platform/ and js.datadome.co too, or name captcha-delivery.com in a policy
+                            r"|<title>[^<]*Attention Required! \| Cloudflare|_cf_chl_opt\s*=|captcha-delivery\.com/(?:captcha|interstitial|[ci]\.js)", re.I)
+
+
+class CutBody(bytes):
+    """What came of a refusal's body before the connection was cut."""
 
 
 class Reply(NamedTuple):
@@ -24,6 +30,11 @@ class Reply(NamedTuple):
     @property
     def text(self):
         return self.body.decode("utf-8", errors="replace")
+
+    @property
+    def cut(self):
+        """The body is not whole: a classify that reads a 403's text must not take a missing word as proof."""
+        return isinstance(self.body, CutBody)
 
 
 def default_classify(reply):
@@ -38,11 +49,12 @@ def default_classify(reply):
 def send(jar, method, url, headers, body=None, *, impersonate, timeout=18):
     """One request with Chrome's connection profile, no environment proxies, redirects not followed. Cookies go in and out through `jar`
     (a CookieJar). Returns (status, lower-cased headers, bytes); a dead network or a cut body is an OSError (but a cut 403 or 429 comes back
-    with the bytes that arrived), and so is a copy that is not a mise install (NotInstalled)."""
+    with the bytes that arrived, as a CutBody), and so is a copy that is not a mise install (NotInstalled)."""
     require_installed()
     request = Request(url, method=method)
     jar.add_cookie_header(request)
     cookie = {"Cookie": request.get_header("Cookie")} if request.has_header("Cookie") else {}
+    whole = True
     try:
         with curl.Session(trust_env=False) as session:
             reply = session.request(method, url, data=body, timeout=timeout, allow_redirects=False, impersonate=impersonate, headers={**headers, **cookie})
@@ -50,11 +62,12 @@ def send(jar, method, url, headers, body=None, *, impersonate, timeout=18):
         reply = error.response  # what had come when the body was cut: a refusal needs no more than its status
         if reply is None or reply.status_code not in (403, 429):
             raise OSError(str(error)) from None
+        whole = False
     cookies = Message()
     for line in reply.headers.get_list("set-cookie"):
         cookies["Set-Cookie"] = line
     jar.extract_cookies(types.SimpleNamespace(info=lambda: cookies), request)
-    return reply.status_code, {key.lower(): value for key, value in reply.headers.items()}, reply.content
+    return reply.status_code, {key.lower(): value for key, value in reply.headers.items()}, reply.content if whole else CutBody(reply.content)
 
 
 class Session:

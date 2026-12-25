@@ -4,8 +4,6 @@ import re
 import time
 from pathlib import Path
 
-from curl_cffi import requests as curl
-
 FALLBACK_MAJOR = 159  # used when the profile has no readable `Last Version`; never 0, so the User-Agent and the connection settings stay consistent with the profile's Chrome
 CHROME_EPOCH = 11644473600  # seconds between 1601-01-01 (Chrome's clock) and 1970-01-01
 
@@ -24,6 +22,7 @@ def user_agent(chrome_dir):
 
 def impersonation(chrome_dir):
     """curl_cffi's Chrome connection profile closest to (not above) the profile's Chrome; curl_cffi's newest "chrome" when none is that old."""
+    from curl_cffi import requests as curl
     below = sorted(int(n[6:]) for n in curl.BrowserType.__members__ if re.fullmatch(r"chrome\d+", n) and int(n[6:]) <= chrome_major(chrome_dir))
     return f"chrome{below[-1]}" if below else "chrome"
 
