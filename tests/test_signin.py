@@ -137,6 +137,17 @@ def test_another_account_is_never_taken(tmp_path, monkeypatch):
     assert read_jar(jar) == [entry("old")]
 
 
+def test_a_session_that_dies_idle_comes_back_every_time(tmp_path, monkeypatch):
+    """care.com closes a session after about half an hour without use: the next read must sign in again, however recent the last good sign-in."""
+    clock, made = [time.time()], []
+    monkeypatch.setattr(signin, "time", types.SimpleNamespace(time=lambda: clock[0], strftime=time.strftime, localtime=time.localtime))
+    monkeypatch.setattr(signin, "enter", lambda *a: made.append(1) or [entry(f"new{len(made)}")])
+    s, sent = site(tmp_path, monkeypatch, [401, 200] * 3, sign_in=lambda: sign_in_chrome(tmp_path / "c.json", "https://example.test/", "example.test"))
+    for n in (1, 2, 3):
+        assert s.request(*GET).status == 200 and len(made) == n
+        clock[0] += 35 * 60
+
+
 def test_an_error_of_the_account_check_is_not_hidden(tmp_path, monkeypatch):
     monkeypatch.setattr(signin, "enter", lambda *a: [entry("new")])
     def broken(saved, fresh): raise PermissionError("jar")
@@ -144,7 +155,7 @@ def test_an_error_of_the_account_check_is_not_hidden(tmp_path, monkeypatch):
         sign_in_chrome(tmp_path / "c.json", "https://example.test/", "example.test", same_account=broken)
 
 
-@pytest.mark.parametrize("error, hours", [(Blocked("challenge"), 24), (PermissionError("no"), 24), (OSError("down"), 1 / 6), (subprocess.CalledProcessError(1, "x"), 1 / 6), (None, 3)])
+@pytest.mark.parametrize("error, hours", [(Blocked("challenge"), 24), (PermissionError("no"), 24), (OSError("down"), 1 / 6), (subprocess.CalledProcessError(1, "x"), 1 / 6), (None, 1 / 6)])
 def test_the_next_try_waits_and_the_wait_outlives_the_process(tmp_path, monkeypatch, capsys, error, hours):
     tries = []
     def enter(*a):

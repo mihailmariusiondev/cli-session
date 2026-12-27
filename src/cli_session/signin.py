@@ -11,7 +11,7 @@ from .errors import Blocked
 from .installed import require_installed
 from .jar import adopt
 
-HOUR = 3600
+HOUR, SOON = 3600, 600
 # What the page shows: a captcha in sight, a sign-in form (the smallest form with a password: a sign-up form asks for more), or neither. A page of another site is still
 # on its way. `ours`: https and the site itself.
 LOOK = """(domain => {
@@ -138,7 +138,8 @@ def enter(cdp, page, domain, item=None, start=(), *, context=None):
 def sign_in_chrome(path, page, domain, *, item=None, start=(), cdp="http://127.0.0.1:9222", names=None, same_account=None):
     """The last step of a renewal, for `Session(sign_in=...)`: True when the jar at `path` got the cookies of a Chrome that is signed in again.
     `page` shows a form with a password only to who is signed out; `start` is the command that makes sure that Chrome is running; `item` the Bitwarden id.
-    `<jar>.signin` spaces the tries over all processes: 24 h after a captcha or a refused login (an account gets locked), 3 h after Chrome came in, 10 minutes else."""
+    `<jar>.signin` spaces the tries over all processes: 24 h after a captcha or a refused login (an account gets locked), 10 minutes else: a site may
+    close an idle session within the hour, so a good sign-in must not bar the next one."""
     require_installed()
     domain = domain.lstrip(".").lower()
     stamp = Path(f"{path}.signin")
@@ -163,10 +164,10 @@ def sign_in_chrome(path, page, domain, *, item=None, start=(), cdp="http://127.0
             raise
         return False
     except Exception as e:  # Chrome, its line, the vault or the page: nothing was refused, so it may be tried again soon
-        wait(600)
+        wait(SOON)
         print(f"cli-session: could not sign in at {domain}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return False
-    wait(3 * HOUR)
+    wait(SOON)
     if not (taken := adopt(path, fresh, names=names, same_account=same_account)):
         print(f"cli-session: Chrome is signed in at {domain}, but its session is another account's or the one that just failed", file=sys.stderr)
     return taken
