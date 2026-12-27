@@ -12,28 +12,30 @@ from .installed import require_installed
 from .jar import adopt
 
 HOUR = 3600
-# What the page shows: a captcha in sight, a sign-in form (the smallest form with a password: a sign-up form asks for more), or neither.
-LOOK = """(() => {
+# What the page shows: a captcha in sight, a sign-in form (the smallest form with a password: a sign-up form asks for more), or neither. A page of another site is still
+# on its way. `ours`: https and the site itself.
+LOOK = """(domain => {
+  const ours = u => u.protocol === 'https:' && (u.hostname === domain || u.hostname.endsWith('.' + domain));
   const seen = e => { const r = e.getBoundingClientRect(), s = getComputedStyle(e);
     return r.width > 1 && r.height > 1 && r.bottom > 0 && r.right > 0 && s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity > 0 };
   const visible = f => [...f.elements].filter(e => e.type !== 'hidden' && seen(e));
   const forms = [...document.forms].filter(f => visible(f).some(e => e.type === 'password')).sort((a, b) => visible(a).length - visible(b).length);
   const captcha = /just a moment|attention required|un momento/i.test(document.title) || [...document.querySelectorAll('iframe')].some(f =>
     /captcha|challenges\\.cloudflare/i.test(f.src) && !/size=invisible/.test(f.src) && seen(f) && f.offsetHeight > 65);
-  return { ready: document.readyState === 'complete' && location.protocol.startsWith('http'), captcha, form: forms[0], visible };
-})()"""
-STATE = f"(() => {{ const p = {LOOK}; return p.captcha ? 'captcha' : !p.ready ? 'loading' : p.form ? 'form' : 'in' }})()"
+  return { ready: document.readyState === 'complete' && ours(location), captcha, form: forms[0], visible, ours };
+})"""
+STATE = f"(domain => {{ const p = ({LOOK})(domain); return p.captcha ? 'captcha' : !p.ready ? 'loading' : p.form ? 'form' : 'in' }})"
 FILL = """((user, password, domain) => {
-  const { form, visible } = %s;
-  const ours = h => h === domain || h.endsWith("." + domain);
-  if (!ours(location.hostname) || !ours(new URL(form.getAttribute("action") || "", location.href).hostname)) return false;
+  const { form, visible, ours } = (%s)(domain);
+  if (!form || !ours(location)) return false;
   const put = (e, v) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(e, v);
     for (const t of ['input', 'change', 'blur']) e.dispatchEvent(new Event(t, { bubbles: true })) };
   const all = visible(form), who = all.find(e => e.tagName === 'INPUT' && ['email', 'text', 'tel'].includes(e.type));
-  if (!who) return false;
+  const go = all.find(e => e.type === 'submit') || all.find(e => e.tagName === 'BUTTON');
+  const to = (go && go.getAttribute('formaction')) || form.getAttribute('action');
+  if (!who || !ours(to ? new URL(to, document.baseURI) : location)) return false;
   put(who, user); put(all.find(e => e.type === 'password'), password);
   for (const e of form.elements) if (e.type === 'checkbox' && /remember|recordar/i.test(e.name + e.id) && !e.checked) e.click();
-  const go = all.find(e => e.type === 'submit') || all.find(e => e.tagName === 'BUTTON');
   setTimeout(() => go ? go.click() : form.requestSubmit(), 500);
   return true;
 })""" % LOOK
@@ -42,13 +44,17 @@ FILL = """((user, password, domain) => {
 class Tab:
     """One background tab of the running Chrome, over its DevTools address."""
 
-    def __init__(self, cdp, page, context=None):
+    def __init__(self, cdp, page, domain, context=None):
         from curl_cffi import requests as curl
+        self.n, self.tab, self.target, self.domain, self.context = 0, None, None, domain, {"browserContextId": context} if context else {}
         self.http = curl.Session(trust_env=False)
-        self.line = self.http.ws_connect(self.http.get(cdp + "/json/version", timeout=10).json()["webSocketDebuggerUrl"], timeout=10)
-        self.n, self.tab, self.context = 0, None, {"browserContextId": context} if context else {}
-        self.target = self.ask("Target.createTarget", url=page, background=True, **self.context)["targetId"]
-        self.tab = self.ask("Target.attachToTarget", targetId=self.target, flatten=True)["sessionId"]
+        try:
+            self.line = self.http.ws_connect(self.http.get(cdp.rstrip("/") + "/json/version", timeout=10).json()["webSocketDebuggerUrl"], timeout=10)
+            self.target = self.ask("Target.createTarget", url=page, background=True, **self.context)["targetId"]
+            self.tab = self.ask("Target.attachToTarget", targetId=self.target, flatten=True)["sessionId"]
+        except BaseException:
+            self.close()
+            raise
 
     def ask(self, method, **params):
         self.n += 1
@@ -74,7 +80,7 @@ class Tab:
         until, last, same = time.monotonic() + seconds, None, 0
         while time.monotonic() < until:
             time.sleep(1)
-            now = self.js(STATE)
+            now = self.js(f"({STATE})({json.dumps(self.domain)})")
             last, same = now, same + 1 if now == last else 1
             if same >= 5 and now in ("in", "form", "captcha"):
                 return now
@@ -87,7 +93,8 @@ class Tab:
     def close(self):
         try:
             self.tab = None
-            self.ask("Target.closeTarget", targetId=self.target)
+            if self.target:
+                self.ask("Target.closeTarget", targetId=self.target)
         except Exception:  # the tab is gone already, or Chrome is
             pass
         self.http.close()
@@ -104,9 +111,11 @@ def bitwarden(item):
     return got
 
 
-def enter(cdp, page, domain, item=None, *, context=None):
-    """The cookies of a Chrome that is signed in at `page`. Raises Blocked at a captcha, PermissionError when the site did not take the login, OSError for the rest."""
-    tab = Tab(cdp, page, context)
+def enter(cdp, page, domain, item=None, start=(), *, context=None):
+    """The cookies of a Chrome that is signed in at `page`. Raises Blocked at a captcha, PermissionError when the login was sent and did not let it in, OSError for the rest."""
+    if start:
+        subprocess.run(start, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=160)
+    tab = Tab(cdp, page, domain, context)
     try:
         state = tab.settle()
         if state == "form" and item:
@@ -115,8 +124,8 @@ def enter(cdp, page, domain, item=None, *, context=None):
                 raise OSError("the sign-in form has changed or is of another site")
             time.sleep(3)
             state = tab.settle()
-            if state == "form":
-                raise PermissionError("the site did not take the login")
+            if state in ("form", None):  # sent: whatever came, not again soon
+                raise PermissionError("the login was sent and the site did not let Chrome in")
         if state == "captcha":
             raise Blocked("challenge")
         if state != "in":
@@ -129,9 +138,9 @@ def enter(cdp, page, domain, item=None, *, context=None):
 def sign_in_chrome(path, page, domain, *, item=None, start=(), cdp="http://127.0.0.1:9222", names=None, same_account=None):
     """The last step of a renewal, for `Session(sign_in=...)`: True when the jar at `path` got the cookies of a Chrome that is signed in again.
     `page` shows a form with a password only to who is signed out; `start` is the command that makes sure that Chrome is running; `item` the Bitwarden id.
-    `<jar>.signin` spaces the tries over all processes: 24 h after a captcha or a refused login (an account gets locked), 3 h after a success, 10 minutes else."""
+    `<jar>.signin` spaces the tries over all processes: 24 h after a captcha or a refused login (an account gets locked), 3 h after Chrome came in, 10 minutes else."""
     require_installed()
-    domain = domain.lstrip(".")
+    domain = domain.lstrip(".").lower()
     stamp = Path(f"{path}.signin")
     try:
         until = float(stamp.read_text())
@@ -147,9 +156,11 @@ def sign_in_chrome(path, page, domain, *, item=None, start=(), cdp="http://127.0
 
     wait(24 * HOUR)  # a run killed half-way may have sent the form
     try:
-        if start:
-            subprocess.run(start, check=True, capture_output=True, timeout=160)
-        fresh = enter(cdp, page, domain, item)
+        fresh = [c for c in enter(cdp, page, domain, item, start) if c["domain"].lstrip(".") == domain or c["domain"].endswith("." + domain)]
+        wait(3 * HOUR)
+        if not (taken := adopt(path, fresh, names=names, same_account=same_account)):
+            print(f"cli-session: Chrome is signed in at {domain}, but its session is another account's or the one that just failed", file=sys.stderr)
+        return taken
     except (Blocked, PermissionError) as e:
         print(f"cli-session: sign-in at {domain} stopped: {'the site shows a captcha' if isinstance(e, Blocked) else e}", file=sys.stderr)
         if isinstance(e, Blocked):
@@ -159,5 +170,3 @@ def sign_in_chrome(path, page, domain, *, item=None, start=(), cdp="http://127.0
         wait(600)
         print(f"cli-session: could not sign in at {domain}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return False
-    wait(3 * HOUR)
-    return adopt(path, [c for c in fresh if c["domain"].lstrip(".") == domain or c["domain"].endswith("." + domain)], names=names, same_account=same_account)

@@ -29,7 +29,7 @@ class Page:
 
     def __init__(self, monkeypatch, *states):
         self.states, self.made, self.takes = list(states), [], True
-        monkeypatch.setattr(signin, "Tab", lambda cdp, page, context: self)
+        monkeypatch.setattr(signin, "Tab", lambda cdp, page, domain, context: self)
         monkeypatch.setattr(signin, "time", types.SimpleNamespace(sleep=lambda s: None, time=time.time, strftime=time.strftime, localtime=time.localtime))
         monkeypatch.setattr(signin, "bitwarden", lambda item: ("me@example.test", 'p"\'\\ñ'))
 
@@ -51,12 +51,62 @@ def test_the_form_is_sent_once_and_the_password_arrives_whole(monkeypatch):
 
 
 @pytest.mark.parametrize("states, item, error", [(["captcha"], "item", Blocked), (["form", "captcha"], "item", Blocked), (["form", "form"], "item", PermissionError),
-                                                 (["form"], None, OSError), ([None], "item", OSError)])
+                                                 (["form", None], "item", PermissionError), (["form"], None, OSError), ([None], "item", OSError)])
 def test_what_stops_it_closes_the_tab_too(monkeypatch, states, item, error):
     page = Page(monkeypatch, *states)
     with pytest.raises(error):
         signin.enter("cdp", "https://example.test/", "example.test", item)
     assert page.made[-1] == "closed" and len(page.made) <= 2
+
+
+class Line:
+    """Chrome's DevTools line: answers by method; `states` are what the page says each second."""
+
+    def __init__(self, states=(), refuse=None):
+        self.states, self.refuse, self.asked, self.queue, self.closed = list(states), refuse, [], [], False
+
+    def get(self, url, timeout): assert url == "http://chrome/json/version"; return types.SimpleNamespace(json=lambda: {"webSocketDebuggerUrl": "ws"})
+    def ws_connect(self, url, timeout): return self
+    def close(self): self.closed = True
+
+    def send_str(self, text):
+        q = json.loads(text)
+        self.asked.append(q["method"])
+        value = {"value": self.states.pop(0)} if q["method"] == "Runtime.evaluate" and self.states else {}
+        result = {"targetId": "t", "sessionId": "s", "result": value, "cookies": [{**entry("v"), "size": 1}]}
+        self.queue += [{"method": "an event"}, {"id": q["id"], **({"error": {}} if q["method"] == self.refuse else {"result": result})}]
+
+    def recv_str(self, timeout): return json.dumps(self.queue.pop(0))
+
+
+TAB = signin.Tab
+
+
+@pytest.fixture
+def chrome(monkeypatch):
+    def make(*a, **kw):
+        line = Line(*a, **kw)
+        monkeypatch.setattr("curl_cffi.requests.Session", lambda **_: line)
+        monkeypatch.setattr(signin, "time", types.SimpleNamespace(sleep=lambda s: None, monotonic=iter(range(10 ** 6)).__next__))
+        return line
+    return make
+
+
+def test_the_tab_waits_until_the_page_is_still_and_is_closed(chrome):
+    line = chrome(["loading", "form", "loading", None] + ["in"] * 5)
+    tab = TAB("http://chrome/", "https://example.test/", "example.test")
+    assert tab.settle() == "in" and not line.states and tab.cookies() == [entry("v")]
+    tab.close()
+    assert line.asked[-1] == "Target.closeTarget" and line.closed
+    chrome(["loading"] * 100)
+    assert TAB("http://chrome", "https://example.test/", "example.test").settle() is None
+
+
+def test_a_tab_that_could_not_be_attached_is_closed(chrome):
+    line = chrome(refuse="Target.attachToTarget")
+    with pytest.raises(OSError):
+        TAB("http://chrome", "https://example.test/", "example.test")
+    assert line.asked[-1] == "Target.closeTarget" and line.closed
 
 
 def test_the_vault_gives_both_or_nothing(monkeypatch):
@@ -144,6 +194,12 @@ def test_a_captcha_at_the_sign_in_cools_the_site_down(tmp_path, monkeypatch):
     with pytest.raises(CoolingDown):
         s.revive("session")
     assert sent == ["GET"]
+    s, sent = site(tmp_path / "b", monkeypatch, [200], sign_in=captcha)
+    with pytest.raises(Blocked):
+        s.revive("other")
+    with pytest.raises(CoolingDown):
+        s.request(*GET)
+    assert sent == []
 
 
 def test_revive_goes_on_to_the_sign_in_when_chrome_lacks_the_cookie(tmp_path, monkeypatch):

@@ -1,6 +1,5 @@
 """One request: paced and serialised, sent with the user's Chrome connection profile, rotated cookies saved, the answer classified."""
 import re
-import time
 import types
 from email.message import Message
 from typing import NamedTuple
@@ -10,10 +9,9 @@ from curl_cffi import requests as curl
 from curl_cffi.requests.exceptions import RequestException
 
 from .chrome import impersonation
-from .errors import Blocked, CoolingDown, LoggedOut
+from .errors import Blocked, LoggedOut
 from .installed import require_installed
 from .jar import entries_from_jar, jar_from_entries, read_jar, save_jar
-from .pacing import read_state
 
 CHALLENGE_PAGE = re.compile(r"<title>[^<]*Just a moment|data-sitekey|class=[\"'][^\"']*(?:g-recaptcha|h-captcha)|<iframe[^>]+(?:recaptcha|hcaptcha)|<img[^>]+captcha"
                             # what only the block page itself holds: ordinary pages load /cdn-cgi/challenge-platform/ and js.datadome.co too, or name captcha-delivery.com in a policy
@@ -84,10 +82,12 @@ class Session:
 
     def revive(self, name):
         """A session for a jar without the cookie `name`: from Chrome's files, else by signing Chrome in. True when the jar has it now."""
-        with self.pacer.locked() as f:
-            if (state := read_state(f))["until"] > time.time():
-                raise CoolingDown(state)
-            return any(step() and any(e["name"] == name for e in read_jar(self.jar_path)) for step in (self.renew, self.sign_in) if step)
+        with self.pacer.turn() as cool:
+            try:
+                return any(step() and any(e["name"] == name for e in read_jar(self.jar_path)) for step in (self.renew, self.sign_in) if step)
+            except Blocked as stop:  # a captcha at the sign-in
+                cool(stop.verdict)
+                raise
 
     def request(self, method, url, headers, body=None, *, idempotent=None):
         """The Reply of a request the site did not refuse. Raises Blocked (cool-down written), CoolingDown (nothing sent), LoggedOut, OSError (network).
