@@ -121,5 +121,6 @@ class Session:
                     else:
                         raise LoggedOut(reply)
             except Blocked as stop:  # a captcha at the sign-in
+                stop.reply = stop.reply or reply
                 self.pacer.halt(stop.verdict)
                 raise
