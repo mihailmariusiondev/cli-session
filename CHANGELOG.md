@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `sign_in_chrome` and `Session(sign_in=...)`: when the session in Chrome's files is over too, a read signs the running Chrome in again (the site's own memory, else the login in Bitwarden), copies the cookies and is sent once more. Writes never do. `Session.revive(name)` does it for a jar without a session.
 - `default_classify` also knows a block page by Cloudflare's challenge script, Cloudflare's "Attention Required!" title and DataDome's captcha or interstitial, whatever the status and the language. Pages that only load those vendors' scripts stay "ok".
 - `Reply.cut` is true for a 403 or 429 whose body was cut (`send` returns it as a `CutBody`, still bytes), so a `classify` that reads the page can tell half of one.
 - `import cli_session` no longer loads curl_cffi: `Session`, `send`, `Reply` and `default_classify` load it on first use.

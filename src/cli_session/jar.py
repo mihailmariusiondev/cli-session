@@ -44,7 +44,12 @@ def renew_from_chrome(path, chrome_dir, domain, *, names=None, profile="Default"
     True only when Chrome holds a value the jar lacks (the same one cannot help). `same_account(saved, fresh)` may refuse the swap, so
     another account in that Chrome never replaces this one. It gets both entry lists and is always asked: `saved` is [] on the first session and also
     after a signed-out answer deleted the login cookies, which the jar alone cannot tell apart; a hook with no account on record accepts."""
-    fresh = [e for e in chrome_cookies(chrome_dir, domain, profile) if names is None or e["name"] in names]
+    return adopt(path, chrome_cookies(chrome_dir, domain, profile), names=names, same_account=same_account)
+
+
+def adopt(path, fresh, *, names=None, same_account=None):
+    """Fresh cookies into the jar file, under the rules of `renew_from_chrome`."""
+    fresh = [e for e in fresh if names is None or e["name"] in names]
     saved = read_jar(path)
     old = [e for e in saved if names is None or e["name"] in names]
     if not fresh or {e["value"] for e in fresh} <= {e["value"] for e in old}:

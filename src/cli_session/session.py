@@ -1,5 +1,6 @@
 """One request: paced and serialised, sent with the user's Chrome connection profile, rotated cookies saved, the answer classified."""
 import re
+import time
 import types
 from email.message import Message
 from typing import NamedTuple
@@ -9,9 +10,10 @@ from curl_cffi import requests as curl
 from curl_cffi.requests.exceptions import RequestException
 
 from .chrome import impersonation
-from .errors import Blocked, LoggedOut
+from .errors import Blocked, CoolingDown, LoggedOut
 from .installed import require_installed
 from .jar import entries_from_jar, jar_from_entries, read_jar, save_jar
+from .pacing import read_state
 
 CHALLENGE_PAGE = re.compile(r"<title>[^<]*Just a moment|data-sitekey|class=[\"'][^\"']*(?:g-recaptcha|h-captcha)|<iframe[^>]+(?:recaptcha|hcaptcha)|<img[^>]+captcha"
                             # what only the block page itself holds: ordinary pages load /cdn-cgi/challenge-platform/ and js.datadome.co too, or name captcha-delivery.com in a policy
@@ -71,23 +73,31 @@ def send(jar, method, url, headers, body=None, *, impersonate, timeout=18):
 
 
 class Session:
-    def __init__(self, pacer, jar_path, chrome_dir, *, load=None, classify=default_classify, renew=None):
+    def __init__(self, pacer, jar_path, chrome_dir, *, load=None, classify=default_classify, renew=None, sign_in=None):
         """`load()` -> CookieJar (default: the entries of `jar_path`); `renew()` -> True if it put a newer session where `load` reads it
-        (usually `renew_from_chrome`); `classify(reply)` as `default_classify`."""
-        self.pacer, self.jar_path, self.chrome_dir, self.classify, self.renew = pacer, jar_path, chrome_dir, classify, renew
+        (usually `renew_from_chrome`); `sign_in()` the same, asked when that did not help (usually `sign_in_chrome`); `classify(reply)` as `default_classify`."""
+        self.pacer, self.jar_path, self.chrome_dir, self.classify, self.renew, self.sign_in = pacer, jar_path, chrome_dir, classify, renew, sign_in
         self.load = load or (lambda: jar_from_entries(read_jar(jar_path)))
 
     def send(self, jar, method, url, headers, body=None):
         return send(jar, method, url, headers, body, impersonate=impersonation(self.chrome_dir))
 
+    def revive(self, name):
+        """A session for a jar without the cookie `name`: from Chrome's files, else by signing Chrome in. True when the jar has it now."""
+        with self.pacer.locked() as f:
+            if (state := read_state(f))["until"] > time.time():
+                raise CoolingDown(state)
+            return any(step() and any(e["name"] == name for e in read_jar(self.jar_path)) for step in (self.renew, self.sign_in) if step)
+
     def request(self, method, url, headers, body=None, *, idempotent=None):
         """The Reply of a request the site did not refuse. Raises Blocked (cool-down written), CoolingDown (nothing sent), LoggedOut, OSError (network).
-        Signed out on an idempotent request (a GET unless said otherwise): the session is re-read from Chrome once and the request repeated once.
+        Signed out on an idempotent request (a GET unless said otherwise): the session is re-read from Chrome and the request repeated once, and once more after `sign_in`.
         A write is never repeated, and a refusal of it carries `write_happened` "unknown": sites have answered 403 to a change they had applied. Only a
         plain sign-out (a 401 or a redirect that is no challenge) says it did not happen. A write sent as a GET needs `idempotent=False`."""
         idempotent = method == "GET" if idempotent is None else idempotent
         happened = False if idempotent else "unknown"
-        for attempt in (0, 1):
+        steps = [step for step in (self.renew, self.sign_in) if step] if idempotent else []
+        while True:
             with self.pacer.turn() as cool:
                 jar = self.load()
                 before = entries_from_jar(jar)
@@ -100,9 +110,16 @@ class Session:
                     raise Blocked(verdict, reply, happened)
             if verdict == "ok":
                 return reply
-            if attempt or not idempotent or not self.renew:
+            if not steps:
                 plain = (reply.status == 401 or 300 <= reply.status < 400) and default_classify(reply) != "challenge"
                 raise LoggedOut(reply, False if plain else happened)
-            with self.pacer.locked():  # renew rewrites the jar: never alongside another process's save
-                if not self.renew():
-                    raise LoggedOut(reply)
+            try:
+                with self.pacer.locked():  # the jar is rewritten: never alongside another process's save
+                    while steps:
+                        if steps.pop(0)():
+                            break
+                    else:
+                        raise LoggedOut(reply)
+            except Blocked as stop:  # a captcha at the sign-in
+                self.pacer.halt(stop.verdict)
+                raise
