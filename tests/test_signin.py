@@ -137,6 +137,13 @@ def test_another_account_is_never_taken(tmp_path, monkeypatch):
     assert read_jar(jar) == [entry("old")]
 
 
+def test_an_error_of_the_account_check_is_not_hidden(tmp_path, monkeypatch):
+    monkeypatch.setattr(signin, "enter", lambda *a: [entry("new")])
+    def broken(saved, fresh): raise PermissionError("jar")
+    with pytest.raises(PermissionError):
+        sign_in_chrome(tmp_path / "c.json", "https://example.test/", "example.test", same_account=broken)
+
+
 @pytest.mark.parametrize("error, hours", [(Blocked("challenge"), 24), (PermissionError("no"), 24), (OSError("down"), 1 / 6), (subprocess.CalledProcessError(1, "x"), 1 / 6), (None, 3)])
 def test_the_next_try_waits_and_the_wait_outlives_the_process(tmp_path, monkeypatch, capsys, error, hours):
     tries = []

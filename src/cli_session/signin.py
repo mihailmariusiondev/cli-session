@@ -157,10 +157,6 @@ def sign_in_chrome(path, page, domain, *, item=None, start=(), cdp="http://127.0
     wait(24 * HOUR)  # a run killed half-way may have sent the form
     try:
         fresh = [c for c in enter(cdp, page, domain, item, start) if c["domain"].lstrip(".") == domain or c["domain"].endswith("." + domain)]
-        wait(3 * HOUR)
-        if not (taken := adopt(path, fresh, names=names, same_account=same_account)):
-            print(f"cli-session: Chrome is signed in at {domain}, but its session is another account's or the one that just failed", file=sys.stderr)
-        return taken
     except (Blocked, PermissionError) as e:
         print(f"cli-session: sign-in at {domain} stopped: {'the site shows a captcha' if isinstance(e, Blocked) else e}", file=sys.stderr)
         if isinstance(e, Blocked):
@@ -170,3 +166,7 @@ def sign_in_chrome(path, page, domain, *, item=None, start=(), cdp="http://127.0
         wait(600)
         print(f"cli-session: could not sign in at {domain}: {type(e).__name__}: {str(e)[:200]}", file=sys.stderr)
         return False
+    wait(3 * HOUR)
+    if not (taken := adopt(path, fresh, names=names, same_account=same_account)):
+        print(f"cli-session: Chrome is signed in at {domain}, but its session is another account's or the one that just failed", file=sys.stderr)
+    return taken
