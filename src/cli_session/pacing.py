@@ -11,14 +11,20 @@ from .errors import CoolingDown
 from .installed import require_installed
 
 
-def cooldown_seconds(retry_after):
-    """Retry-After (seconds or HTTP date) as a wait, at least 60 s; one hour when the site gave none."""
-    raw = str(retry_after or "").strip()
+def retry_after_seconds(value, default=None):
+    """The one reader of Retry-After: seconds from now that it asks for (a count or an HTTP date; 0 for a date gone by), `default` when it is
+    absent or unreadable. A CLI adds its own floor and default, never its own parser."""
+    raw = "" if value is None else str(value).strip()
     try:
-        delay = int(raw) if raw.isdecimal() else parsedate_to_datetime(raw).timestamp() - time.time()
-    except (TypeError, ValueError):
-        delay = 3600
-    return max(60, delay)
+        delay = float(raw) if raw.replace(".", "", 1).isdecimal() else parsedate_to_datetime(raw).timestamp() - time.time()
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return default if delay == float("inf") else max(0, delay)
+
+
+def cooldown_seconds(retry_after):
+    """Retry-After as a cool-down: at least 60 s; one hour when the site gave none."""
+    return max(60, retry_after_seconds(retry_after or None, 3600))
 
 
 def read_state(f):

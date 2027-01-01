@@ -519,3 +519,52 @@ def test_contract_hint_and_envelope():
     e = envelope(2, "usage", error=error("usage", "bad", "run it"))
     assert e["ok"] is False and e["exit_code"] == 2 and set(e["error"]) == {"code", "message", "retryable", "write_happened", "next_step"}
     assert envelope(0, "ok", {"x": 1})["error"] is None and sorted(EXIT) == [0, 1, 2, 3, 4, 5, 6]
+
+
+# --- Retry-After, read in one place ---
+
+@pytest.mark.parametrize("value, seconds", [("120", 120), (" 5 ", 5), (90, 90), ("1.5", 1.5), ("Thu, 01 Jan 1970 00:20:00 GMT", 200), ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
+                                            (None, None), ("", None), ("soon", None), ("-5", None), ("9" * 400, None), ("Thu, 99 Foo 2026", None)])
+def test_retry_after_is_seconds_from_now_else_the_default(monkeypatch, value, seconds):
+    monkeypatch.setattr(pacing, "time", types.SimpleNamespace(time=lambda: 1000.0))
+    assert pacing.retry_after_seconds(value) == seconds
+    assert pacing.retry_after_seconds(value, 7) == (7 if seconds is None else seconds)
+    assert pacing.cooldown_seconds(value) == (3600 if seconds is None else max(60, seconds))
+    assert pacing.retry_after_seconds(0, 7) == 0 and pacing.cooldown_seconds(0) == 3600  # the number 0 stays «none» for the cool-down, as before
+
+
+# --- ask only what changed ---
+
+def asking(tmp_path, monkeypatch, answers, classify=cli_session.default_classify):
+    monkeypatch.setattr(pacing, "time", types.SimpleNamespace(time=real_time.time, sleep=lambda s: None))
+    sent = []
+
+    def send(jar, method, url, headers, body=None, *, impersonate):
+        sent.append(headers)
+        return (*answers.pop(0), b"")
+    monkeypatch.setattr(session_module, "send", send)
+    return Session(Pacer(tmp_path / "pace.json", interval=(0, 0)), tmp_path / "jar.json", "/chrome", classify=classify), sent
+
+
+def test_a_read_asks_only_for_what_changed_when_the_site_sent_a_validator(tmp_path, monkeypatch):
+    site, sent = asking(tmp_path, monkeypatch, [(200, {"etag": 'W/"a1"', "last-modified": "Thu, 01 Jan 1970 00:00:00 GMT"}), (304, {})],
+                        classify=lambda reply: "ok" if reply.status == 200 else "logged_out")  # a CLI's classify reads the page: a 304 has none
+    headers = {"Accept": "text/html"}
+    first = site.request("GET", "https://example.test/a", headers)
+    assert site.request("GET", "https://example.test/a", headers, seen=first.headers).status == 304
+    assert sent[1] == {"Accept": "text/html", "If-None-Match": 'W/"a1"', "If-Modified-Since": "Thu, 01 Jan 1970 00:00:00 GMT"}
+    assert headers == {"Accept": "text/html"} == sent[0] and site.pacer.state()["until"] == 0
+
+
+def test_nothing_is_added_without_a_validator_nor_to_a_write(tmp_path, monkeypatch):
+    site, sent = asking(tmp_path, monkeypatch, [(200, {}), (200, {}), (200, {})])
+    site.request("GET", "https://example.test/a", {}, seen={"content-type": "text/html"})
+    site.request("GET", "https://example.test/a", {}, seen={"etag": '"a"'}, idempotent=False)  # a write sent as a GET
+    site.request("POST", "https://example.test/a", {}, b"x=1", seen={"etag": '"a"'})
+    assert sent == [{}, {}, {}]
+
+
+def test_a_304_nobody_asked_for_is_the_clis_to_judge(tmp_path, monkeypatch):
+    site, _ = asking(tmp_path, monkeypatch, [(304, {})], classify=lambda reply: "odd")
+    with pytest.raises(Blocked):
+        site.request("GET", "https://example.test/a", {}, seen={})

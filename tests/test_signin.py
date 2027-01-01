@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from cli_session import Blocked, CoolingDown, LoggedOut, Pacer, Session, installed, pacing, read_jar, save_jar, session as session_module, sign_in_chrome, signin
+from cli_session import Blocked, CoolingDown, LoggedOut, Pacer, Session, installed, pacing, read_jar, renew_from_chrome, save_jar, session as session_module, sign_in_chrome, signin
+from cli_session import jar as jar_module
 
 GET = "GET", "https://example.test/a", {}
 
@@ -227,3 +228,114 @@ def test_revive_goes_on_to_the_sign_in_when_chrome_lacks_the_cookie(tmp_path, mo
     assert s.revive("session") is True
     s.sign_in = None
     assert s.revive("session") is False
+
+
+# --- one account, one renewal ---
+
+def one_account(tmp_path, monkeypatch):
+    """A jar whose copy of the session is deliberately bad, Chrome's files holding the same bad one, and a site that takes only the good one."""
+    made, sent = [], []
+    monkeypatch.setattr(jar_module, "chrome_cookies", lambda *a: [entry("bad")])
+    monkeypatch.setattr(signin, "enter", lambda *a: made.append(1) or [entry("good")])
+
+    def send(jar, method, url, headers, body=None, *, impersonate):
+        sent.append(next(c.value for c in jar))
+        return 200 if sent[-1] == "good" else 401, {}, b""
+    monkeypatch.setattr(session_module, "send", send)
+    path = tmp_path / "c.json"
+    save_jar(path, [entry("bad")])
+
+    def command():
+        return Session(Pacer(tmp_path / "pace.json", interval=(0, 0)), path, "/chrome", renew=lambda: renew_from_chrome(path, "/chrome", "example.test"),
+                       sign_in=lambda: sign_in_chrome(path, "https://example.test/", "example.test"))
+    return command, made, sent
+
+
+def test_a_bad_copy_of_the_session_is_signed_in_again_once(tmp_path, monkeypatch):
+    command, made, sent = one_account(tmp_path, monkeypatch)
+    assert command().request(*GET).status == 200 and made == [1] and sent == ["bad", "good"]
+
+
+def test_a_command_refused_while_another_renewed_repeats_with_that_session(tmp_path, monkeypatch):
+    command, made, sent = one_account(tmp_path, monkeypatch)
+    late, first = command(), command()
+    locked, calls = late.pacer.locked, []
+
+    def meanwhile():  # the second lock `late` takes is the one to renew: the other command gets there first
+        calls.append(1)
+        if len(calls) == 2:
+            assert first.request(*GET).status == 200
+        return locked()
+    late.pacer.locked = meanwhile
+    assert late.request(*GET).status == 200 and made == [1] and sent == ["bad", "bad", "good", "good"]
+
+
+def test_a_command_goes_on_with_each_renewal_of_the_other_up_to_the_sign_in(tmp_path, monkeypatch):
+    """Chrome's copy is over too: the other command renews from it and then signs in, both while this one is on its way."""
+    command, made, sent = one_account(tmp_path, monkeypatch)
+    monkeypatch.setattr(jar_module, "chrome_cookies", lambda *a: [entry("stale")])
+    late, first = command(), command()
+    locked, calls, step = late.pacer.locked, [], first.sign_in
+
+    def meanwhile():
+        calls.append(1)
+        if len(calls) == 2:
+            first.renew()
+            (tmp_path / "c.json.renewed").write_text("the other command")
+        if len(calls) == 4:
+            step()
+            (tmp_path / "c.json.renewed").write_text("the other command again")
+        return locked()
+    late.pacer.locked = meanwhile
+    assert late.request(*GET).status == 200 and made == [1] and sent == ["bad", "stale", "good"]
+
+
+def test_cookies_that_change_at_each_refusal_are_not_taken_for_a_renewal(tmp_path, monkeypatch):
+    sent, renewals = [], []
+
+    def send(jar, method, url, headers, body=None, *, impersonate):
+        sent.append(1)
+        return 401, {}, b""
+    monkeypatch.setattr(session_module, "send", send)
+    save_jar(tmp_path / "c.json", [entry("old")])
+    session = Session(Pacer(tmp_path / "pace.json", interval=(0, 0)), tmp_path / "c.json", "/chrome", renew=lambda: renewals.append(1) and False)
+    locked = session.pacer.locked
+    calls = []
+
+    def meanwhile():  # another command, refused too, saved a new token of its own
+        calls.append(1)
+        if len(calls) == 2:
+            save_jar(tmp_path / "c.json", [entry("old"), entry("another", "csrf")])
+        return locked()
+    session.pacer.locked = meanwhile
+    with pytest.raises(LoggedOut):
+        session.request(*GET)
+    assert sent == [1] and renewals == [1]
+
+
+def test_a_refusal_that_deletes_the_cookie_is_not_taken_for_a_renewal(tmp_path, monkeypatch):
+    sent, renewals = [], []
+
+    def send(jar, method, url, headers, body=None, *, impersonate):
+        sent.append(1)
+        jar.clear()
+        return 401, {}, b""
+    monkeypatch.setattr(session_module, "send", send)
+    save_jar(tmp_path / "c.json", [entry("old")])
+    session = Session(Pacer(tmp_path / "pace.json", interval=(0, 0)), tmp_path / "c.json", "/chrome", renew=lambda: renewals.append(1) and False)
+    with pytest.raises(LoggedOut):
+        session.request(*GET)
+    assert sent == [1] and renewals == [1]
+
+
+def test_revive_finds_the_session_another_command_brought_while_it_waited(tmp_path, monkeypatch):
+    save_jar(tmp_path / "c.json", [])
+    session = Session(Pacer(tmp_path / "pace.json", interval=(0, 0)), tmp_path / "c.json", "/chrome", renew=lambda: pytest.fail("renewed twice"),
+                      sign_in=lambda: pytest.fail("signed in twice"))
+    turn = session.pacer.turn
+
+    def meanwhile():
+        save_jar(tmp_path / "c.json", [entry("v")])
+        return turn()
+    session.pacer.turn = meanwhile
+    assert session.revive("session") is True
