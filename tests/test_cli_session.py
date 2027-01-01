@@ -1,4 +1,5 @@
 """Offline suite: no sockets (pytest-socket); the connection, Chrome's cookie reader and the clock are replaced."""
+import fcntl
 import json
 import os
 import socket
@@ -15,7 +16,7 @@ from curl_cffi.requests.exceptions import RequestException
 from http.cookiejar import Cookie
 
 import cli_session
-from cli_session import (Blocked, CoolingDown, LoggedOut, NotInstalled, Pacer, Session, chrome_cookies, entries_from_jar, impersonation, jar_from_entries,
+from cli_session import (Blocked, Busy, CoolingDown, LoggedOut, NotInstalled, Pacer, Session, chrome_cookies, entries_from_jar, impersonation, jar_from_entries,
                          read_jar, renew_from_chrome, save_jar, user_agent)
 from cli_session import installed as installed_module, pacing, session as session_module
 
@@ -568,3 +569,323 @@ def test_a_304_nobody_asked_for_is_the_clis_to_judge(tmp_path, monkeypatch):
     site, _ = asking(tmp_path, monkeypatch, [(304, {})], classify=lambda reply: "odd")
     with pytest.raises(Blocked):
         site.request("GET", "https://example.test/a", {}, seen={})
+
+
+# --- one count per website and account ---
+
+@pytest.fixture
+def counts(tmp_path, monkeypatch):
+    """The count's files in a temporary place, and a clock at 12:00 that moves only when told or slept on: (write the caps, the clock, the waits)."""
+    noon = real_time.mktime((2027, 3, 10, 12, 0, 0, 0, 0, -1))
+    clock, slept = [noon], []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        clock[0] += seconds
+    monkeypatch.setattr(pacing, "time", types.SimpleNamespace(time=lambda: clock[0], sleep=sleep, localtime=real_time.localtime, mktime=real_time.mktime))
+    monkeypatch.setattr(pacing, "COUNTS", tmp_path / "counts")
+    monkeypatch.setattr(pacing, "CAPS", tmp_path / "caps.json")
+    return (lambda sites: (tmp_path / "caps.json").write_text(json.dumps(sites))), clock, slept
+
+
+@pytest.mark.parametrize("window, later, wait", [("30s", 10, 20), ("10min", 60, 540), ("hour", 1200, 2400), ("day", 3600, 11 * 3600), ("24h", 3600, 23 * 3600)])
+def test_whoever_would_pass_a_cap_waits_until_there_is_room(counts, window, later, wait):
+    caps, clock, slept = counts
+    caps({"site": {window: 2}})
+    count = pacing.Count("site", "me")
+    assert count.take() == 0 == count.take() and slept == []
+    clock[0] += later
+    assert count.take(wait=False) == wait and slept == []
+    assert count.take() == 0 and sum(slept) == wait and max(slept) <= 60
+
+
+def test_every_kind_goes_into_one_total_with_its_weight_and_the_tightest_window_rules(counts):
+    caps, clock, _ = counts
+    caps({"site": {"10min": [10, "what it is"], "hour": [12, "what it is"], "weights": [{"page": 5}, "what it is"]}})
+    count = pacing.Count("site")
+    assert count.take("page") == 0 == count.take("message", 5)
+    assert count.take("message", wait=False) == 600
+    clock[0] += 600
+    assert count.take("message", 2, wait=False) == 0
+    assert count.take("message", wait=False) == 3000  # the hour holds 12
+
+
+def test_what_the_site_shows_as_sent_counts_and_so_does_what_is_still_on_its_way(counts):
+    caps, clock, _ = counts
+    caps({"mail": {"24h": 3}})
+    count, noon = pacing.Count("mail", "me"), clock[0]
+    sent = [noon - 90000, noon - 100, noon - 50]  # written by hand or by a program, one of them before yesterday noon
+    assert count.take(done=lambda: sent, wait=False) == 0
+    assert count.take(done=lambda: sent, wait=False) > 0  # the one just taken is not in Sent yet
+    sent.append(noon)  # it landed: counted once
+    assert count.take(done=lambda: sent, wait=False) == 86400 - 100
+    assert len(json.loads(count.path.read_text())) == 1
+
+
+def test_a_record_kept_in_whole_seconds_does_not_count_a_send_twice(counts):
+    caps, clock, _ = counts
+    caps({"mail": {"24h": 2}})
+    clock[0] += 0.7
+    count, sent = pacing.Count("mail"), []
+    assert count.take(done=lambda: sent, wait=False) == 0
+    sent.append(int(clock[0]))  # Sent says the second, not the fraction
+    assert count.take(done=lambda: sent, wait=False) == 0
+
+
+def test_weights_with_fractions_never_slip_past_a_cap(counts):
+    caps, _, _ = counts
+    caps({"site": {"10min": 0.4, "weights": {"a": 0.1, "b": [0.2, "what it is"], "c": 0.3, "d": 0.5}}})
+    count = pacing.Count("site")
+    count.path.parent.mkdir()
+    count.path.write_text(json.dumps([[pacing.time.time() - n, w] for n, w in ((3, 0.1), (2, 0.2), (1, 0.3))]))
+    assert count.take("d", wait=False) == 599
+
+
+@pytest.mark.parametrize("site", [{"hour": 0}, {"day": -1}, {"hour": "70"}, {"hour": None}, {"weights": None}, {"weights": {"page": "5"}}, {"hour": []}, {"Hour": 70}, [70]])
+def test_a_figure_that_cannot_be_understood_stops_the_request_and_writes_nothing(counts, site):
+    caps, _, _ = counts
+    caps({"site": site})
+    count = pacing.Count("site")
+    with pytest.raises(OSError):
+        count.take("page")
+    assert not count.path.exists()
+
+
+def test_a_file_kept_elsewhere_may_hold_other_things_for_the_site(counts, tmp_path):
+    (tmp_path / "limits.json").write_text(json.dumps({"site": {"hour": [1, "what it is"], "gap_s": [[1, 2], "not a window"]}}))
+    count = pacing.Count("site", caps=tmp_path / "limits.json")
+    assert count.take(wait=False) == 0 and count.take(wait=False) == 3600
+
+
+def test_a_count_keeps_a_week(counts):
+    caps, clock, _ = counts
+    count = pacing.Count("site")
+    count.take()
+    clock[0] += 7 * 86400
+    count.take()
+    assert len(json.loads(count.path.read_text())) == 2
+    clock[0] += 2 * 86400
+    count.take()
+    assert len(json.loads(count.path.read_text())) == 2
+
+
+def test_what_weighs_more_than_a_cap_still_goes_when_nothing_else_is_counted(counts):
+    caps, _, _ = counts
+    caps({"site": {"10min": 3, "weights": {"page": 5}}})
+    count = pacing.Count("site")
+    assert count.take("page", wait=False) == 0 and count.take("page", wait=False) == 600
+
+
+def test_accounts_are_counted_apart_and_a_site_without_a_figure_is_counted_and_never_held(counts):
+    caps, _, slept = counts
+    count, other = pacing.Count("site", "one"), pacing.Count("site", "two")
+    assert [count.take() for _ in range(50)] == [0] * 50  # no file of caps at all
+    caps({"elsewhere": {"day": 1}, "site": {"weights": {"page": 5}}})
+    assert count.take() == 0 and slept == [] and len(json.loads(count.path.read_text())) == 51
+    caps({"site": {"day": 51}})  # the figure given later finds what was counted
+    assert count.take(wait=False) > 0 and other.take(wait=False) == 0
+    assert oct(count.path.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.parametrize("broken", ["caps", "count", "named caps that is not there"])
+def test_a_file_that_cannot_be_read_stops_the_request(counts, tmp_path, broken):
+    caps, _, _ = counts
+    caps({})
+    count = pacing.Count("site", caps=tmp_path / "gone.json" if broken.startswith("named") else None)
+    if broken == "caps":
+        (tmp_path / "caps.json").write_text("{")
+    if broken == "count":
+        count.path.parent.mkdir()
+        count.path.write_text("[[1,")
+    with pytest.raises(OSError):
+        count.take()
+
+
+def test_every_paced_request_is_counted(counts, tmp_path):
+    caps, _, slept = counts
+    caps({"site": {"weights": {"page": 5}}})
+    pacer = Pacer(tmp_path / "pace.json", interval=(0, 0), count=pacing.Count("site"))
+    with pacer.turn():
+        pass
+    with pacer.turn("page"):
+        pass
+    assert [weight for _, weight in json.loads(pacer.count.path.read_text())] == [1, 5]
+    pacer.halt("drift", 300)
+    with pytest.raises(CoolingDown):
+        with pacer.turn():
+            pass
+    assert len(json.loads(pacer.count.path.read_text())) == 2  # nothing sent, nothing counted
+
+
+def held(path):
+    """Whether somebody holds the lock of a pacer's file."""
+    with path.open("a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def while_waiting(monkeypatch, then):
+    """Runs `then` once, in the middle of the first wait: what another program does meanwhile."""
+    nap, ran = pacing.time.sleep, []
+
+    def sleep(seconds):
+        if seconds and not ran:
+            ran.append(True)
+            then()
+        nap(seconds)
+    monkeypatch.setattr(pacing.time, "sleep", sleep)
+
+
+def test_a_request_that_fits_does_not_wait_behind_one_that_does_not(counts, tmp_path, monkeypatch):
+    caps, _, _ = counts
+    caps({"site": {"10min": 20, "weights": {"page": 5}}})
+    pacer, sent = Pacer(tmp_path / "pace.json", interval=(0, 0), count=pacing.Count("site")), []
+    pacer.count.take(n=17)
+
+    def a_message():
+        assert not held(pacer.path)
+        with pacer.turn("message"):
+            sent.append("message")
+    while_waiting(monkeypatch, a_message)
+    with pacer.turn("page"):
+        sent.append("page")
+    assert sent == ["message", "page"]
+
+
+def test_a_stop_written_during_a_wait_ends_it_and_nothing_more_goes(counts, tmp_path, monkeypatch):
+    caps, _, slept = counts
+    caps({"site": {"day": 1}})
+    pacer, sent = Pacer(tmp_path / "pace.json", interval=(0, 0), count=pacing.Count("site")), []
+    pacer.count.take()
+
+    def a_captcha():
+        assert not held(pacer.path)
+        pacer.halt("captcha", 300)
+    while_waiting(monkeypatch, a_captcha)
+    with pytest.raises(CoolingDown):
+        with pacer.turn():
+            sent.append("request")
+    assert sent == [] and sum(slept) == 60 and len(json.loads(pacer.count.path.read_text())) == 1
+
+
+def test_a_wait_sleeps_a_minute_at_a_time_sees_a_changed_figure_and_says_it_once(counts, monkeypatch, capsys):
+    caps, _, slept = counts
+    caps({"site": {"hour": 1}})
+    count = pacing.Count("site")
+    count.take()
+    while_waiting(monkeypatch, lambda: caps({"site": {"hour": 2}}))
+    assert count.take() == 0 and slept == [60]
+    assert capsys.readouterr().err.count("at its limit") == 1
+    assert count.take() == 0 and sum(slept) == 60 + 3540 and max(slept) == 60  # until the first one leaves the hour
+    assert capsys.readouterr().err.count("at its limit") == 1
+
+
+def test_a_long_wait_asks_the_record_again_only_before_it_adds(counts):
+    caps, clock, _ = counts
+    caps({"mail": {"24h": 1}})
+    noon, asked = clock[0], []
+
+    def shown():
+        asked.append(clock[0])
+        return [noon - 100]
+    assert pacing.Count("mail").take(done=shown) == 0
+    assert len(asked) == 2 and asked[-1] == noon + 86300
+
+
+def test_what_is_dated_later_than_now_does_not_count(counts):
+    caps, clock, slept = counts
+    caps({"site": {"30s": 1}})
+    count = pacing.Count("site")
+    count.take()
+    clock[0] -= 30 * 86400  # the clock was set back
+    assert count.take(wait=False) == 0 and slept == [] and len(json.loads(count.path.read_text())) == 2
+
+
+@pytest.mark.parametrize("ledger", ["null", "{}", "[1]", "[[1]]", '[["a", 1]]', "[[1, null]]"])
+def test_a_count_of_another_shape_stops_the_request(counts, ledger):
+    count = pacing.Count("site")
+    count.path.parent.mkdir()
+    count.path.write_text(ledger)
+    with pytest.raises(OSError):
+        count.take()
+    assert count.path.read_text() == ledger
+
+
+def test_no_room_before_the_deadline_is_busy_and_nothing_is_sent(counts, tmp_path):
+    caps, clock, slept = counts
+    caps({"site": {"hour": 1}})
+    pacer, sent = Pacer(tmp_path / "pace.json", interval=(0, 0), count=pacing.Count("site")), []
+    pacer.count.take()
+    deadline = clock[0] + 300
+    for _ in "ab":  # one deadline for the try and its retry
+        with pytest.raises(Busy) as stop:
+            pacer.count.take(deadline=deadline)
+    with pytest.raises(Busy):
+        with pacer.turn(deadline=deadline):
+            sent.append("request")
+    assert isinstance(stop.value, CoolingDown) and (stop.value.reason, stop.value.exit_code, stop.value.until) == ("busy", 5, clock[0] + 3600)
+    assert sent == [] and sum(slept) == 0 and len(json.loads(pacer.count.path.read_text())) == 1
+    with pacer.turn(deadline=clock[0] + 3600):  # room in time: it waits for it
+        sent.append("request")
+    assert sent == ["request"] and sum(slept) == 3600
+
+
+def test_a_deadline_holds_when_the_room_moves_away_during_the_wait(counts, monkeypatch):
+    caps, clock, slept = counts
+    caps({"site": {"10min": 1}})
+    count = pacing.Count("site")
+    count.take()
+    while_waiting(monkeypatch, lambda: caps({"site": {"10min": 1, "day": 1}}))
+    with pytest.raises(Busy):
+        count.take(deadline=clock[0] + 700)
+    assert slept == [60]
+
+
+def test_what_must_go_is_counted_over_the_cap_without_waiting_but_never_through_a_stop(counts, tmp_path):
+    caps, _, slept = counts
+    caps({"site": {"hour": 1}})
+    pacer, sent = Pacer(tmp_path / "pace.json", interval=(0, 0), count=pacing.Count("site")), []
+    assert pacer.count.take(over_cap=True) == 0 == pacer.count.take(over_cap=True)
+    with pacer.turn(over_cap=True):
+        sent.append("the read that proves a write")
+    assert sent and sum(slept) == 0 and len(json.loads(pacer.count.path.read_text())) == 3
+    assert pacer.count.take(wait=False) > 0
+    pacer.halt("captcha", 300)
+    with pytest.raises(CoolingDown):
+        with pacer.turn(over_cap=True):
+            sent.append("more")
+    assert len(sent) == 1
+
+
+ONE_PROGRAM = """
+import sys
+from pathlib import Path
+from cli_session import pacing
+pacing.COUNTS, pacing.CAPS = Path(sys.argv[1]), Path(sys.argv[2])
+pacing.SPANS["10min"] = 0.5
+sys.stdin.read()  # both start together
+for _ in range(6):
+    pacing.Count(sys.argv[3]).take()
+"""
+
+
+@pytest.mark.parametrize("site, capped", [("capped", True), ("free", False)])
+def test_two_processes_at_once_never_pass_a_cap_together_and_without_a_figure_neither_waits(tmp_path, site, capped):
+    (tmp_path / "caps.json").write_text(json.dumps({"capped": {"10min": 4}}))
+    env = {**os.environ, "PYTHONPATH": str(Path(cli_session.__file__).parent.parent)}
+    argv = [sys.executable, "-c", ONE_PROGRAM, str(tmp_path / "counts"), str(tmp_path / "caps.json"), site]
+    programs = [subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in "ab"]
+    for program in programs:
+        program.stdin.close()
+    told = [program.stderr.read() for program in programs]
+    assert [program.wait(timeout=30) for program in programs] == [0, 0], told
+    times = sorted(at for at, _ in json.loads((tmp_path / "counts" / f"{site}.json").read_text()))
+    most = max(sum(0 <= at - first < 0.5 for at in times) for first in times)
+    assert len(times) == 12
+    if capped:
+        assert most <= 4 and times[-1] - times[0] >= 1 and "capped is at its limit" in "".join(told)
+    else:
+        assert most > 4 and "".join(told) == ""

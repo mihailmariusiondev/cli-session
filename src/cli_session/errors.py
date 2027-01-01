@@ -1,4 +1,4 @@
-"""Typed stops a CLI maps to its own envelope by `exit_code`: LoggedOut 3, Blocked and CoolingDown 5, and 6 for the first two when they answered a
+"""Typed stops a CLI maps to its own envelope by `exit_code`: LoggedOut 3, Blocked, CoolingDown and Busy 5, and 6 for the first two when they answered a
 write that may have landed (`write_happened` "unknown")."""
 
 
@@ -37,3 +37,10 @@ class CoolingDown(Blocked):
     def __init__(self, state):
         super().__init__(state["reason"] or "cooling_down")
         self.until, self.reason = state["until"], state["reason"]
+
+
+class Busy(CoolingDown):
+    """The site's count has no room before the caller's deadline; nothing was sent and the site said nothing. `until`: when there is room."""
+
+    def __init__(self, until):
+        super().__init__({"reason": "busy", "until": until})
